@@ -31,6 +31,8 @@ from ultralytics.nn.modules import (
     SPPF,
     A2C2f,
     AConv,
+    ADLiteBottleneck,
+    ADLiteC3k,
     ADown,
     Bottleneck,
     BottleneckCSP,
@@ -40,9 +42,11 @@ from ultralytics.nn.modules import (
     C2fPSA,
     C3Ghost,
     C3k2,
+    C3k2_ADLite,
     C3x,
     CBFuse,
     CBLinear,
+    CDStripRepDW,
     Classify,
     Concat,
     Conv,
@@ -253,7 +257,7 @@ class BaseModel(torch.nn.Module):
         """
         # BN folds into a QAT conv exactly, its per-channel weight range scales along; merged branches and transposed
         # convs have no such rescale for their ranges, so they stay as trained
-        skip = (Conv2, ConvTranspose, RepConv, RepVGGDW) if is_qat(self) else ()
+        skip = (Conv2, ConvTranspose, RepConv, RepVGGDW, CDStripRepDW) if is_qat(self) else ()
         if not self.is_fused():
             for m in self.model.modules():
                 if isinstance(m, skip):
@@ -271,7 +275,7 @@ class BaseModel(torch.nn.Module):
                 if isinstance(m, RepConv):
                     m.fuse_convs()
                     m.forward = m.forward_fuse  # update forward
-                if isinstance(m, RepVGGDW):
+                if isinstance(m, (RepVGGDW, CDStripRepDW)):
                     m.fuse()
                     m.forward = m.forward_fuse
                 if isinstance(m, Detect):
@@ -285,6 +289,7 @@ class BaseModel(torch.nn.Module):
         return not any(
             (isinstance(m, (Conv, ConvTranspose)) and hasattr(m, "bn"))
             or (isinstance(m, (RepConv, RepVGGDW)) and hasattr(m, "conv1"))
+            or (isinstance(m, CDStripRepDW) and hasattr(m, "dw_lk"))
             or (isinstance(m, Detect) and m.cv2 is not None and getattr(m, "one2one_cv2", None) is not None)
             for m in self.modules()
         )
@@ -2102,6 +2107,9 @@ def parse_model(d, ch, verbose=True):
             C2,
             C2f,
             C3k2,
+            C3k2_ADLite,
+            ADLiteBottleneck,
+            ADLiteC3k,
             RepNCSPELAN4,
             ELAN1,
             ADown,
@@ -2128,6 +2136,8 @@ def parse_model(d, ch, verbose=True):
             C2,
             C2f,
             C3k2,
+            C3k2_ADLite,
+            ADLiteC3k,
             C2fAttn,
             C3,
             C3TR,
@@ -2173,7 +2183,7 @@ def parse_model(d, ch, verbose=True):
             if m in repeat_modules:
                 args.insert(2, n)  # number of repeats
                 n = 1
-            if m is C3k2:  # for M/L/X sizes
+            if m in {C3k2, C3k2_ADLite}:  # for M/L/X sizes
                 legacy = False
                 if scale in {"m", "l", "x"}:
                     args[3:4] = [True]  # slice assignment also supplies c3k when the YAML omits it

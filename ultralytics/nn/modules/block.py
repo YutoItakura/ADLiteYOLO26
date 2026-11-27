@@ -27,6 +27,8 @@ __all__ = (
     "SPP",
     "SPPELAN",
     "SPPF",
+    "ADLiteBottleneck",
+    "ADLiteC3k",
     "AConv",
     "ADown",
     "Attention",
@@ -39,10 +41,13 @@ __all__ = (
     "C2fPSA",
     "C3Ghost",
     "C3k2",
+    "C3k2_ADLite",
     "C3x",
     "CBFuse",
     "CBLinear",
+    "CDStripRepDW",
     "ContrastiveHead",
+    "ECAGate",
     "GhostBottleneck",
     "HGBlock",
     "HGStem",
@@ -2123,3 +2128,244 @@ class RealNVP(nn.Module):
         z, log_det = self.backward_p(x)
         # Closed-form log N(z; 0, I) in 2-D; fp32 keeps z**2 from overflowing under AMP.
         return -0.5 * (z.float() ** 2).sum(-1) - math.log(2 * math.pi) + log_det
+
+
+class ECAGate(nn.Module):
+    """Efficient Channel Attention (ECA) gate for ultra-lightweight chromatic channel recalibration."""
+
+    def __init__(self, k_size: int = 3):
+        """Initialize ECAGate with a 1D convolution across channel statistics.
+
+        Args:
+            k_size (int): Kernel size of the 1D channel convolution.
+        """
+        super().__init__()
+        self.pool = nn.AdaptiveAvgPool2d(1)
+        self.conv = nn.Conv1d(1, 1, kernel_size=k_size, padding=k_size // 2, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply channel-wise attention gating to the input feature map."""
+        w = self.pool(x).squeeze(-1).transpose(-1, -2)
+        w = self.conv(w).transpose(-1, -2).unsqueeze(-1).sigmoid()
+        return x * w
+
+
+class CDStripRepDW(nn.Module):
+    """Center-Difference and Asymmetric Strip Re-parameterizable Depthwise Convolution.
+
+    Combines a large square depthwise kernel, orthogonal strip kernels (1xk, kx1) for anisotropic leaf geometry,
+    a per-channel learnable center-difference 3x3 kernel for micro-lesion local contrast, and a batch-normalized
+    identity path during training. At inference (`fuse()`), all five branches fold analytically into a single kxk
+    depthwise convolution with zero extra latency or parameter overhead.
+    """
+
+    def __init__(self, c: int, k: int = 5):
+        """Initialize CDStripRepDW module.
+
+        Args:
+            c (int): Number of input and output channels.
+            k (int): Odd kernel size (>= 3) of the target re-parameterized depthwise convolution.
+        """
+        super().__init__()
+        assert k >= 3 and k % 2 == 1, f"CDStripRepDW kernel size k must be odd and >= 3, got {k}."
+        p = k // 2
+        self.c = c
+        self.k = k
+        self.dw_lk = Conv(c, c, k, 1, p, g=c, act=False)
+        self.dw_h = Conv(c, c, (1, k), 1, (0, p), g=c, act=False)
+        self.dw_v = Conv(c, c, (k, 1), 1, (p, 0), g=c, act=False)
+
+        self.cd_weight = nn.Parameter(torch.empty(c, 1, 3, 3))
+        nn.init.kaiming_uniform_(self.cd_weight, a=math.sqrt(5))
+        self.cd_theta = nn.Parameter(torch.zeros(c, 1, 1, 1))
+        self.cd_bn = nn.BatchNorm2d(c)
+
+        self.id_bn = nn.BatchNorm2d(c)
+        self.act = nn.SiLU()
+
+    def _get_cd_kernel(self) -> torch.Tensor:
+        """Compute the effective 3x3 center-difference depthwise kernel."""
+        theta = torch.sigmoid(self.cd_theta)
+        w_sum = self.cd_weight.sum(dim=(2, 3), keepdim=True)
+        return self.cd_weight - F.pad(theta * w_sum, (1, 1, 1, 1))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Run multi-branch depthwise extraction during training."""
+        y = (
+            self.dw_lk(x)
+            + self.dw_h(x)
+            + self.dw_v(x)
+            + self.cd_bn(F.conv2d(x, self._get_cd_kernel(), padding=1, groups=self.c))
+            + self.id_bn(x)
+        )
+        return self.act(y)
+
+    def forward_fuse(self, x: torch.Tensor) -> torch.Tensor:
+        """Run single-branch depthwise convolution after structural re-parameterization."""
+        return self.act(self.conv(x))
+
+    @torch.no_grad()
+    def fuse(self) -> None:
+        """Fold all parallel depthwise, strip, center-difference, and identity branches into one kxk Conv2d."""
+        if hasattr(self, "conv"):
+            return
+        p = self.k // 2
+        conv_lk = fuse_conv_and_bn(self.dw_lk.conv, self.dw_lk.bn) if hasattr(self.dw_lk, "bn") else self.dw_lk.conv
+        conv_h = fuse_conv_and_bn(self.dw_h.conv, self.dw_h.bn) if hasattr(self.dw_h, "bn") else self.dw_h.conv
+        conv_v = fuse_conv_and_bn(self.dw_v.conv, self.dw_v.bn) if hasattr(self.dw_v, "bn") else self.dw_v.conv
+
+        w_cd = self._get_cd_kernel()
+        cd_conv = nn.Conv2d(self.c, self.c, 3, 1, 1, groups=self.c, bias=False).to(
+            device=conv_lk.weight.device, dtype=conv_lk.weight.dtype
+        )
+        cd_conv.weight.data.copy_(w_cd)
+        fused_cd = fuse_conv_and_bn(cd_conv, self.cd_bn)
+
+        id_conv = nn.Conv2d(self.c, self.c, 1, 1, 0, groups=self.c, bias=False).to(
+            device=conv_lk.weight.device, dtype=conv_lk.weight.dtype
+        )
+        nn.init.ones_(id_conv.weight)
+        fused_id = fuse_conv_and_bn(id_conv, self.id_bn)
+
+        w = conv_lk.weight.data.clone()
+        b = conv_lk.bias.data.clone()
+
+        w[:, :, p : p + 1, :] += conv_h.weight.data
+        b += conv_h.bias.data
+
+        w[:, :, :, p : p + 1] += conv_v.weight.data
+        b += conv_v.bias.data
+
+        pad_cd = p - 1
+        w += F.pad(fused_cd.weight.data, (pad_cd, pad_cd, pad_cd, pad_cd))
+        b += fused_cd.bias.data
+
+        w[:, :, p : p + 1, p : p + 1] += fused_id.weight.data
+        b += fused_id.bias.data
+
+        conv_lk.weight.data.copy_(w)
+        conv_lk.bias.data.copy_(b)
+        self.conv = conv_lk
+
+        del self.dw_lk, self.dw_h, self.dw_v, self.cd_weight, self.cd_theta, self.cd_bn, self.id_bn
+
+
+class ADLiteBottleneck(nn.Module):
+    """Partial-Channel Dual-Scale Rep-DW Bottleneck with Chromatic Pointwise Mixing (ADLite-YOLO26)."""
+
+    def __init__(
+        self,
+        c1: int,
+        c2: int,
+        shortcut: bool = True,
+        k: int = 5,
+        r: float = 0.5,
+    ):
+        """Initialize ADLiteBottleneck.
+
+        Args:
+            c1 (int): Input channels.
+            c2 (int): Output channels.
+            shortcut (bool): Whether to use residual shortcut connection when `c1 == c2`.
+            k (int): Odd kernel size for `CDStripRepDW`.
+            r (float): Partial channel ratio routed through spatial `CDStripRepDW` (0 < r <= 1).
+        """
+        super().__init__()
+        self.proj = Conv(c1, c2, 1, 1) if c1 != c2 else nn.Identity()
+        self.c_sp = max(int(c2 * r), 1)
+        self.c_id = c2 - self.c_sp
+        self.rep_dw = CDStripRepDW(self.c_sp, k=k)
+        self.pw = Conv(c2, c2, 1, 1)
+        self.eca = ECAGate(k_size=3)
+        self.add = shortcut and c1 == c2
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply partial re-parameterizable depthwise spatial extraction and chromatic channel mixing."""
+        h = self.proj(x)
+        if self.c_id > 0:
+            h_sp, h_id = h.split((self.c_sp, self.c_id), dim=1)
+            y = torch.cat((self.rep_dw(h_sp), h_id), dim=1)
+        else:
+            y = self.rep_dw(h)
+        y = self.eca(self.pw(y))
+        return x + y if self.add else y
+
+
+class ADLiteC3k(C3):
+    """CSP sub-block stacking `ADLiteBottleneck` modules with large re-parameterizable kernels."""
+
+    def __init__(
+        self,
+        c1: int,
+        c2: int,
+        n: int = 1,
+        shortcut: bool = True,
+        g: int = 1,
+        e: float = 0.5,
+        k: int = 9,
+        r: float = 0.5,
+    ):
+        """Initialize ADLiteC3k module.
+
+        Args:
+            c1 (int): Input channels.
+            c2 (int): Output channels.
+            n (int): Number of `ADLiteBottleneck` blocks.
+            shortcut (bool): Whether to use shortcut connections.
+            g (int): Kept for `C3` signature compatibility.
+            e (float): Hidden channel expansion ratio.
+            k (int): Odd kernel size for `CDStripRepDW`.
+            r (float): Partial channel ratio for spatial processing.
+        """
+        super().__init__(c1, c2, n, shortcut, g, e)
+        c_ = int(c2 * e)
+        self.m = nn.Sequential(*(ADLiteBottleneck(c_, c_, shortcut=shortcut, k=k, r=r) for _ in range(n)))
+
+
+class C3k2_ADLite(C2f):
+    """Scale-decoupled `C3k2` replacement using `ADLiteBottleneck` (shallow) and `ADLiteC3k` (deep)."""
+
+    def __init__(
+        self,
+        c1: int,
+        c2: int,
+        n: int = 1,
+        c3k: bool = False,
+        e: float = 0.5,
+        attn: bool = False,
+        g: int = 1,
+        shortcut: bool = True,
+        k_s: int = 5,
+        k_d: int = 9,
+        r_s: float = 0.25,
+        r_d: float = 0.5,
+    ):
+        """Initialize C3k2_ADLite module.
+
+        Args:
+            c1 (int): Input channels.
+            c2 (int): Output channels.
+            n (int): Number of inner blocks.
+            c3k (bool): If True, uses deep large-kernel `ADLiteC3k`; otherwise shallow low-MAC `ADLiteBottleneck`.
+            e (float): Hidden channel expansion ratio.
+            attn (bool): Whether to pair `ADLiteBottleneck` with `PSABlock` attention.
+            g (int): Groups argument kept for `C3k2` drop-in compatibility.
+            shortcut (bool): Whether to use shortcut connections.
+            k_s (int): Kernel size for shallow (`c3k=False`) blocks.
+            k_d (int): Kernel size for deep (`c3k=True` or `attn=True`) blocks.
+            r_s (float): Partial channel ratio for shallow (`c3k=False`) blocks.
+            r_d (float): Partial channel ratio for deep (`c3k=True` or `attn=True`) blocks.
+        """
+        super().__init__(c1, c2, n, shortcut, g, e)
+        self.m = nn.ModuleList(
+            nn.Sequential(
+                ADLiteBottleneck(self.c, self.c, shortcut=shortcut, k=k_d, r=r_d),
+                PSABlock(self.c, attn_ratio=0.5, num_heads=max(self.c // 64, 1)),
+            )
+            if attn
+            else ADLiteC3k(self.c, self.c, 2, shortcut=shortcut, g=g, k=k_d, r=r_d)
+            if c3k
+            else ADLiteBottleneck(self.c, self.c, shortcut=shortcut, k=k_s, r=r_s)
+            for _ in range(n)
+        )
+
