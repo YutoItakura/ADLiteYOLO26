@@ -1,0 +1,244 @@
+---
+title: Export YOLO26 to Google Coral Edge TPU (TFLite)
+comments: true
+description: Learn how to export YOLO26 models to Google Coral Edge TPU format for high-speed, low-power inference on mobile and embedded devices.
+keywords: YOLO26, TFLite Edge TPU, TensorFlow Lite, model export, machine learning, edge computing, neural networks, Ultralytics
+---
+
+# Export YOLO26 Models to Google Coral Edge TPU (TFLite) Format
+
+Deploying [computer vision](https://www.ultralytics.com/glossary/computer-vision-cv) models on devices with limited computational power, such as mobile or embedded systems, can be tricky. Using a model format that is optimized for faster performance simplifies the process. The [TensorFlow Lite](https://developers.google.com/edge/litert) [Edge TPU](https://gweb-coral-full.uc.r.appspot.com/docs/edgetpu/models-intro/) model format is designed to use minimal power while delivering fast performance for neural networks.
+
+Exporting to the Edge TPU format lets you optimize your [Ultralytics YOLO26](../models/yolo26.md) models for high-speed, low-power inference. In this guide, we'll walk you through converting your models to the Edge TPU format, making it easier for your models to perform well on various mobile and embedded devices.
+
+## Why Should You Export to Edge TPU?
+
+Exporting models to [TensorFlow](https://www.ultralytics.com/glossary/tensorflow) Edge TPU makes [machine learning](https://www.ultralytics.com/glossary/machine-learning-ml) tasks fast and efficient. This technology suits applications with limited power, computing resources, and connectivity. The Edge TPU is Google's edge version of its [Tensor Processing Unit](https://www.ultralytics.com/glossary/tpu-tensor-processing-unit) (TPU) hardware accelerator. It speeds up TensorFlow Lite models on edge devices. The image below shows an example of the process involved.
+
+<p align="center">
+  <img width="100%" src="https://cdn.ul.run/i/1ae94bc857840372b88ae8bf00492b39.avif" alt="TensorFlow Lite Edge TPU compilation workflow">
+</p>
+
+The Edge TPU works with quantized models. [Quantization](https://www.ultralytics.com/glossary/model-quantization) makes models smaller and faster without losing much [accuracy](https://www.ultralytics.com/glossary/accuracy). It is ideal for the limited resources of [edge computing](https://www.ultralytics.com/glossary/edge-computing), allowing applications to respond quickly by reducing latency and allowing for quick data processing locally, without cloud dependency. Local processing also keeps user data private and secure since it's not sent to a remote server.
+
+## Key Features of Edge TPU
+
+Here are the key features that make Edge TPU a strong model format choice for developers:
+
+- **Optimized Performance on Edge Devices**: The Edge TPU delivers fast neural network inference through quantization, model optimization, hardware acceleration, and compiler optimization. Its minimalistic architecture contributes to its smaller size and cost-efficiency.
+
+- **High Computational Throughput**: Edge TPU combines specialized hardware acceleration and efficient runtime execution to achieve high computational throughput. It is well-suited for deploying machine learning models with stringent performance requirements on edge devices.
+
+- **Efficient Matrix Computations**: The TensorFlow Edge TPU is optimized for matrix operations, which are crucial for [neural network](https://www.ultralytics.com/glossary/neural-network-nn) computations. This efficiency is key in machine learning models, particularly those requiring numerous and complex matrix multiplications and transformations.
+
+## Deployment Options with Edge TPU
+
+Before exporting YOLO26 models to the Edge TPU format, it helps to understand where these models are typically used.
+
+Edge TPU offers various deployment options for machine learning models, including:
+
+- **On-Device Deployment**: TensorFlow Edge TPU models can be directly deployed on mobile and embedded devices. On-device deployment allows the models to execute directly on the hardware, eliminating the need for cloud connectivity, either by embedding the model in the application bundle or downloading it on demand.
+
+- **Hybrid Deployment**: A hybrid approach combines on-device and cloud deployment and offers a versatile and scalable solution for deploying machine learning models. Advantages include on-device processing for quick responses and [cloud computing](https://www.ultralytics.com/glossary/cloud-computing) for more complex computations.
+
+## Supported Tasks
+
+Edge TPU export supports six of the seven Ultralytics tasks. Semantic segmentation is available only with YOLO26, the only family that ships that head. Depth estimation is not supported because its INT8 model emits an `EXP` v2 operator that the Edge TPU compiler cannot parse.
+
+{% set unsupported = ["depth"] %}
+{% include "macros/supported-tasks.md" %}
+
+The Edge TPU compiler maps the operations it supports onto the accelerator and leaves the rest on the CPU, so task support does not mean every operation runs on the TPU.
+
+For instance segmentation, the INT8 export scales mask coefficients and prototypes reciprocally to preserve box precision. Decode masks by multiplying the two outputs from the same export. The [ST Edge AI integration](stedgeai.md#supported-tasks) uses the same output convention.
+
+## Exporting YOLO26 Models to Edge TPU
+
+You can expand model compatibility and deployment flexibility by converting YOLO26 models to TensorFlow Edge TPU.
+
+### Installation
+
+To install the required package, run:
+
+!!! tip "Installation"
+
+    === "CLI"
+
+        ```bash
+        # Install the required package for YOLO26
+        pip install ultralytics
+        ```
+
+For detailed instructions and best practices related to the installation process, check our [Ultralytics Installation guide](../quickstart.md). While installing the required packages for YOLO26, if you encounter any difficulties, consult our [Common Issues guide](../guides/yolo-common-issues.md) for solutions and tips.
+
+### Usage
+
+All [Ultralytics YOLO26 models](../models/index.md) are designed to support export out of the box, making it easy to integrate them into your preferred deployment workflow. You can [view the full list of supported export formats and configuration options](../modes/export.md) to choose the best setup for your application.
+
+The Edge TPU format supports the [Export](../modes/export.md), [Predict](../modes/predict.md), and [Validate](../modes/val.md) modes. Inference and validation run on Coral Edge TPU hardware. Export your model, then load the exported model to run inference or validate its accuracy.
+
+!!! example "Export"
+
+    === "Python"
+
+        ```python
+        from ultralytics import YOLO
+
+        # Load a YOLO26 model
+        model = YOLO("yolo26n.pt")
+
+        # Export the model to Edge TPU format
+        model.export(format="edgetpu")  # creates 'yolo26n_saved_model/yolo26n_full_integer_quant_edgetpu.tflite'
+        ```
+
+    === "CLI"
+
+        ```bash
+        # Export a YOLO26n PyTorch model to Edge TPU format
+        yolo export model=yolo26n.pt format=edgetpu # creates 'yolo26n_saved_model/yolo26n_full_integer_quant_edgetpu.tflite'
+        ```
+
+!!! example "Predict"
+
+    === "Python"
+
+        ```python
+        from ultralytics import YOLO
+
+        # Load the exported Edge TPU model
+        model = YOLO("yolo26n_saved_model/yolo26n_full_integer_quant_edgetpu.tflite")
+
+        # Run inference
+        results = model("https://ultralytics.com/images/bus.jpg")
+        ```
+
+    === "CLI"
+
+        ```bash
+        # Run inference with the exported Edge TPU model
+        yolo predict model=yolo26n_saved_model/yolo26n_full_integer_quant_edgetpu.tflite source='https://ultralytics.com/images/bus.jpg'
+        ```
+
+!!! example "Validate"
+
+    === "Python"
+
+        ```python
+        from ultralytics import YOLO
+
+        # Load the exported Edge TPU model
+        model = YOLO("yolo26n_saved_model/yolo26n_full_integer_quant_edgetpu.tflite")
+
+        # Validate accuracy on the COCO8 dataset
+        metrics = model.val(data="coco8.yaml")
+        ```
+
+    === "CLI"
+
+        ```bash
+        # Validate the exported Edge TPU model
+        yolo val model=yolo26n_saved_model/yolo26n_full_integer_quant_edgetpu.tflite data=coco8.yaml
+        ```
+
+### Export Arguments
+
+| Argument   | Type                      | Default     | Description                                                                                                                                                                                                                                                      |
+| ---------- | ------------------------- | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `format`   | `str`                     | `'edgetpu'` | Target format for the exported model, defining compatibility with various deployment environments.                                                                                                                                                               |
+| `imgsz`    | `int` or `tuple`          | `640`       | Desired image size for the model input. Can be an integer for square images or a tuple `(height, width)` for specific dimensions.                                                                                                                                |
+| `quantize` | `int` or `str`            | `8`/auto    | Quantization precision. `8` (INT8) is required and auto-enabled for Edge TPU, compressing the model and speeding up inference with minimal accuracy loss on edge devices. Replaces the deprecated `half`/`int8` flags.                                           |
+| `opset`    | `int`                     | `None`      | Specifies the ONNX opset version for the intermediate ONNX graph. If not set, uses opset `18` (lower on PyTorch < 2.4), capped at the installed `onnx` version.                                                                                                  |
+| `data`     | `str`                     | `None`      | Path to the [dataset](../datasets/index.md) YAML, essential for quantization; classification instead takes a dataset directory or a built-in dataset name. If omitted with `quantize=8`, Ultralytics selects the default calibration dataset for the model task. |
+| `fraction` | `float`, `int`, or `list` | `1.0`       | Calibration subset as a ratio, image count, or `[train, val, test]` ratios/counts. Two-item lists leave `test` full, while `0` skips it.                                                                                                                         |
+| `device`   | `str`                     | `None`      | Specifies the device for exporting: CPU (`device=cpu`).                                                                                                                                                                                                          |
+
+!!! tip
+
+    Use an x86 Linux machine when exporting to Edge TPU.
+
+For more details about the export process, visit the [Ultralytics documentation page on exporting](../modes/export.md).
+
+## Deploying Exported YOLO26 Edge TPU Models
+
+After successfully exporting your Ultralytics YOLO26 models to Edge TPU format, you can now deploy them. The primary and recommended first step for running a Edge TPU model is to use the `YOLO("model_edgetpu.tflite")` method, as outlined in the previous usage code snippet.
+
+However, for in-depth instructions on deploying your Edge TPU models, take a look at the following resources:
+
+- **[Coral Edge TPU on a Raspberry Pi with Ultralytics YOLO26](../guides/coral-edge-tpu-on-raspberry-pi.md)**: Discover how to integrate Coral Edge TPUs with Raspberry Pi for enhanced machine learning capabilities.
+
+- **[Edge TPU Compiler](https://gweb-coral-full.uc.r.appspot.com/docs/edgetpu/compiler/)**: Learn how the Edge TPU compiler maps TensorFlow Lite models onto the accelerator and which operations it supports.
+
+- **[Run Inference on the Edge TPU with Python](https://gweb-coral-full.uc.r.appspot.com/docs/edgetpu/tflite-python/#overview)**: Explore how to use the TensorFlow Lite Python API for Edge TPU applications, including setup and usage guidelines.
+
+## Summary
+
+In this guide, we've learned how to export Ultralytics YOLO26 models to Edge TPU format. By following the steps above, you can run your computer vision applications faster and with less power on edge devices.
+
+For further details on usage, visit the [Coral Edge TPU official website](https://developers.google.com/coral).
+
+## FAQ
+
+### How do I export a YOLO26 model to Edge TPU format?
+
+To export a YOLO26 model to Edge TPU format, you can follow these steps:
+
+!!! example "Usage"
+
+    === "Python"
+
+        ```python
+        from ultralytics import YOLO
+
+        # Load a YOLO26 model
+        model = YOLO("yolo26n.pt")
+
+        # Export the model to Edge TPU format
+        model.export(format="edgetpu")  # creates 'yolo26n_saved_model/yolo26n_full_integer_quant_edgetpu.tflite'
+
+        # Load the exported Edge TPU model
+        edgetpu_model = YOLO("yolo26n_saved_model/yolo26n_full_integer_quant_edgetpu.tflite")
+
+        # Run inference
+        results = edgetpu_model("https://ultralytics.com/images/bus.jpg")
+        ```
+
+    === "CLI"
+
+        ```bash
+        # Export a YOLO26n PyTorch model to Edge TPU format
+        yolo export model=yolo26n.pt format=edgetpu # creates 'yolo26n_saved_model/yolo26n_full_integer_quant_edgetpu.tflite'
+
+        # Run inference with the exported model
+        yolo predict model=yolo26n_saved_model/yolo26n_full_integer_quant_edgetpu.tflite source='https://ultralytics.com/images/bus.jpg'
+        ```
+
+For complete details on exporting models to other formats, refer to our [export guide](../modes/export.md).
+
+### What are the benefits of exporting YOLO26 models to Edge TPU?
+
+Exporting YOLO26 models to Edge TPU offers [several benefits](#why-should-you-export-to-edge-tpu):
+
+- **Optimized Performance**: Achieve high-speed neural network performance with minimal power consumption.
+- **Reduced Latency**: Quick local data processing without the need for cloud dependency.
+- **Enhanced Privacy**: Local processing keeps user data private and secure.
+
+This makes it ideal for applications in edge computing, where devices have limited power and computational resources.
+
+### Can I deploy Edge TPU models on mobile and embedded devices?
+
+Yes, TensorFlow Lite Edge TPU models can be deployed directly on mobile and embedded devices. This deployment approach allows models to execute directly on the hardware, offering faster and more efficient inferencing. For integration examples, check our [guide on deploying Coral Edge TPU on Raspberry Pi](../guides/coral-edge-tpu-on-raspberry-pi.md).
+
+### What are some common use cases for Edge TPU models?
+
+Common use cases for Edge TPU models include:
+
+- **Smart Cameras**: Enhancing real-time image and video analysis.
+- **IoT Devices**: Enabling smart home and industrial automation.
+- **Healthcare**: Accelerating medical imaging and diagnostics.
+- **Retail**: Improving inventory management and customer behavior analysis.
+
+These applications benefit from the high performance and low power consumption of Edge TPU models. Discover more about [usage scenarios](#deployment-options-with-edge-tpu).
+
+### How can I troubleshoot issues while exporting or deploying Edge TPU models?
+
+If you encounter issues while exporting or deploying Edge TPU models, refer to our [Common Issues guide](../guides/yolo-common-issues.md) for troubleshooting tips. This guide covers common problems and solutions to help you ensure smooth operation. For additional support, visit our [Help Center](../help/index.md).
