@@ -48,6 +48,7 @@ __all__ = (
     "CDStripRepDW",
     "ContrastiveHead",
     "ECAGate",
+    "SCGate",
     "GhostBottleneck",
     "HGBlock",
     "HGStem",
@@ -2150,6 +2151,32 @@ class ECAGate(nn.Module):
         return x * w
 
 
+class SCGate(nn.Module):
+    """Dual-domain Spatial-Channel Foreground Gate to suppress background clutter while recalibrating channels."""
+
+    def __init__(self, k_ch: int = 3, k_sp: int = 7):
+        """Initialize SCGate with 1D channel attention and 2D spatial foreground gating.
+
+        Args:
+            k_ch (int): Kernel size for 1D channel convolution.
+            k_sp (int): Kernel size for 2D spatial foreground mask convolution.
+        """
+        super().__init__()
+        self.pool = nn.AdaptiveAvgPool2d(1)
+        self.ch_conv = nn.Conv1d(1, 1, kernel_size=k_ch, padding=k_ch // 2, bias=False)
+        self.sp_conv = nn.Conv2d(2, 1, kernel_size=k_sp, padding=k_sp // 2, bias=True)
+        nn.init.zeros_(self.sp_conv.weight)
+        nn.init.constant_(self.sp_conv.bias, 1.0)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply channel recalibration followed by spatial foreground suppression."""
+        wc = self.pool(x).squeeze(-1).transpose(-1, -2)
+        wc = self.ch_conv(wc).transpose(-1, -2).unsqueeze(-1).sigmoid()
+        x = x * wc
+        ws = torch.cat((x.mean(dim=1, keepdim=True), x.amax(dim=1, keepdim=True)), dim=1)
+        return x * self.sp_conv(ws).sigmoid()
+
+
 class CDStripRepDW(nn.Module):
     """Center-Difference and Asymmetric Strip Re-parameterizable Depthwise Convolution.
 
@@ -2181,13 +2208,18 @@ class CDStripRepDW(nn.Module):
         self.cd_bn = nn.BatchNorm2d(c)
 
         self.id_bn = nn.BatchNorm2d(c)
+        # Scale 5 parallel BN branches by 1/sqrt(5) at init to preserve unit variance and prevent FP16 overflow
+        branch_scale = 1.0 / math.sqrt(5.0)
+        for bn in (self.dw_lk.bn, self.dw_h.bn, self.dw_v.bn, self.cd_bn, self.id_bn):
+            nn.init.constant_(bn.weight, branch_scale)
         self.act = nn.SiLU()
 
     def _get_cd_kernel(self) -> torch.Tensor:
-        """Compute the effective 3x3 center-difference depthwise kernel."""
-        theta = torch.sigmoid(self.cd_theta)
-        w_sum = self.cd_weight.sum(dim=(2, 3), keepdim=True)
-        return self.cd_weight - F.pad(theta * w_sum, (1, 1, 1, 1))
+        """Compute the effective 3x3 center-difference depthwise kernel in FP32-safe precision."""
+        w = self.cd_weight.float()
+        theta = torch.sigmoid(self.cd_theta.float())
+        w_sum = w.sum(dim=(2, 3), keepdim=True)
+        return (w - F.pad(theta * w_sum, (1, 1, 1, 1))).to(self.cd_weight.dtype)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Run multi-branch depthwise extraction during training."""
@@ -2251,7 +2283,7 @@ class CDStripRepDW(nn.Module):
 
 
 class ADLiteBottleneck(nn.Module):
-    """Partial-Channel Dual-Scale Rep-DW Bottleneck with Chromatic Pointwise Mixing (ADLite-YOLO26)."""
+    """Partial-Channel Dual-Scale Rep-DW Bottleneck with Spatial-Channel Foreground Gate and Zero-Centered MLP."""
 
     def __init__(
         self,
@@ -2260,6 +2292,7 @@ class ADLiteBottleneck(nn.Module):
         shortcut: bool = True,
         k: int = 5,
         r: float = 0.5,
+        e_pw: float = 0.75,
     ):
         """Initialize ADLiteBottleneck.
 
@@ -2269,25 +2302,30 @@ class ADLiteBottleneck(nn.Module):
             shortcut (bool): Whether to use residual shortcut connection when `c1 == c2`.
             k (int): Odd kernel size for `CDStripRepDW`.
             r (float): Partial channel ratio routed through spatial `CDStripRepDW` (0 < r <= 1).
+            e_pw (float): Channel ratio for the 2-layer chromatic pointwise MLP (`pw1 -> SCGate -> pw2(act=False)`).
         """
         super().__init__()
         self.proj = Conv(c1, c2, 1, 1) if c1 != c2 else nn.Identity()
         self.c_sp = max(int(c2 * r), 1)
         self.c_id = c2 - self.c_sp
+        c_mid = max(int(c2 * e_pw), 8)
         self.rep_dw = CDStripRepDW(self.c_sp, k=k)
-        self.pw = Conv(c2, c2, 1, 1)
-        self.eca = ECAGate(k_size=3)
+        self.pw1 = Conv(c2, c_mid, 1, 1, act=True)
+        self.gate = SCGate(k_ch=3, k_sp=7)
+        # Linear (act=False) final projection enables negative residual values to actively suppress background FPs
+        self.pw2 = Conv(c_mid, c2, 1, 1, act=False)
+        nn.init.constant_(self.pw2.bn.weight, 0.5)
         self.add = shortcut and c1 == c2
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Apply partial re-parameterizable depthwise spatial extraction and chromatic channel mixing."""
+        """Apply partial re-parameterizable depthwise extraction, foreground gating, and zero-centered channel MLP."""
         h = self.proj(x)
         if self.c_id > 0:
             h_sp, h_id = h.split((self.c_sp, self.c_id), dim=1)
             y = torch.cat((self.rep_dw(h_sp), h_id), dim=1)
         else:
             y = self.rep_dw(h)
-        y = self.eca(self.pw(y))
+        y = self.pw2(self.gate(self.pw1(y)))
         return x + y if self.add else y
 
 
@@ -2302,7 +2340,7 @@ class ADLiteC3k(C3):
         shortcut: bool = True,
         g: int = 1,
         e: float = 0.5,
-        k: int = 9,
+        k: int = 7,
         r: float = 0.5,
     ):
         """Initialize ADLiteC3k module.
@@ -2336,7 +2374,7 @@ class C3k2_ADLite(C2f):
         g: int = 1,
         shortcut: bool = True,
         k_s: int = 5,
-        k_d: int = 9,
+        k_d: int = 7,
         r_s: float = 0.25,
         r_d: float = 0.5,
     ):
