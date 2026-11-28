@@ -152,6 +152,7 @@ def build_pretrain(
     teacher_weights: str = "yolo26s.pt",
     student_cfg: str = "yolo26s-adlite.yaml",
     output_path: str = "yolo26s-adlite-pretrain.pt",
+    nc: int = 3,
     img_dirs: list[str] | None = None,
     imgsz: int = 640,
     epochs: int = 12,
@@ -167,10 +168,10 @@ def build_pretrain(
     # Load official teacher (auto-downloads if needed)
     teacher_yolo = YOLO(teacher_weights)
     teacher, _ = load_checkpoint(teacher_yolo.ckpt_path or teacher_weights, device="cpu", fuse=False)
-    nc = teacher.yaml["nc"]
+    teacher_nc = teacher.yaml["nc"]
 
-    # Build student with matching nc (80) so Detect head also transfers 100%
-    student = DetectionModel(student_cfg, nc=nc, verbose=False)
+    # Build student with teacher_nc during alignment so Detect head projections also match teacher
+    student = DetectionModel(student_cfg, nc=teacher_nc, verbose=False)
     student.names = deepcopy(teacher.names)
     apply_analytical_init(teacher, student)
 
@@ -266,6 +267,16 @@ def build_pretrain(
     else:
         export_model = deepcopy(student).cpu()
 
+    if nc != teacher_nc:
+        target_model = DetectionModel(student_cfg, nc=nc, verbose=False)
+        # Keep native nc=3 head channel layout while transferring all matching backbone/neck/head weights
+        csd = export_model.float().state_dict()
+        matched = {k: v for k, v in csd.items() if k in target_model.state_dict() and v.shape == target_model.state_dict()[k].shape}
+        target_model.load_state_dict(matched, strict=False)
+        target_model.model[-1].bias_init()
+        LOGGER.info(f"Adapted pretrained checkpoint head from nc={teacher_nc} to nc={nc} ({len(matched)}/{len(target_model.state_dict())} tensors).")
+        export_model = target_model
+
     export_model.eval()
     for p in export_model.parameters():
         p.requires_grad_(False)
@@ -293,6 +304,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--teacher", type=str, default="yolo26s.pt", help="Official teacher weights (e.g. yolo26s.pt)")
     parser.add_argument("--student-cfg", type=str, default="yolo26s-adlite.yaml", help="Student ADLite YAML config")
     parser.add_argument("--out", type=str, default="yolo26s-adlite-pretrain.pt", help="Output .pt checkpoint path")
+    parser.add_argument("--nc", type=int, default=3, help="Target number of classes for output pretrain.pt")
     parser.add_argument("--img-dirs", type=str, nargs="*", default=None, help="Optional image directories for alignment")
     parser.add_argument("--imgsz", type=int, default=640, help="Alignment image size (640 is fast and scale-equivariant)")
     parser.add_argument("--epochs", type=int, default=12, help="Number of feature-alignment epochs (0 = analytical only)")
@@ -310,6 +322,7 @@ if __name__ == "__main__":
         teacher_weights=opt.teacher,
         student_cfg=opt.student_cfg,
         output_path=opt.out,
+        nc=opt.nc,
         img_dirs=opt.img_dirs,
         imgsz=opt.imgsz,
         epochs=opt.epochs,

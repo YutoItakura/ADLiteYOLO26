@@ -6,7 +6,7 @@
 #   - Deep stages (P4/P5 & Neck): partial (r=0.5) 9x9 CDStripRepDW + ECAGate for whole-leaf anisotropic geometry
 
 # Parameters
-nc: 5 # White-spot, Brown-spot, Yellow-leaf, Black-spot, Multiple (overridden by data.yaml during training)
+nc: 3 # number of classes (White-spot, Brown-spot, Yellow-leaf)
 end2end: True # NMS-free end-to-end detection head
 reg_max: 1 # Direct continuous regression (DFL-free)
 scales: # model compound scaling constants, e.g. 'model=yolo26n-adlite.yaml'
