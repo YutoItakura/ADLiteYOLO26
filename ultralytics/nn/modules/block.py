@@ -2131,36 +2131,36 @@ class RealNVP(nn.Module):
 
 
 class ECAGate(nn.Module):
-    """Residual-centered Efficient Channel Attention (ECA) gate initialized as an exact identity mapping."""
+    """Non-expansive Efficient Channel Attention (ECA) gate in (0, 1) to suppress domain-noisy channels."""
 
     def __init__(self, k_size: int = 3):
-        """Initialize ECAGate with a zero-initialized 1D convolution across channel statistics.
+        """Initialize ECAGate with a zero-initialized 1D convolution and positive bias for smooth pass-through.
 
         Args:
             k_size (int): Kernel size of the 1D channel convolution.
         """
         super().__init__()
         self.pool = nn.AdaptiveAvgPool2d(1)
-        self.conv = nn.Conv1d(1, 1, kernel_size=k_size, padding=k_size // 2, bias=False)
+        self.conv = nn.Conv1d(1, 1, kernel_size=k_size, padding=k_size // 2, bias=True)
         nn.init.zeros_(self.conv.weight)
+        nn.init.constant_(self.conv.bias, 1.0)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Apply identity-centered channel-wise attention gating in range (0, 2)."""
+        """Apply bounded (0, 1) channel-wise denoising gate."""
         w = self.pool(x).squeeze(-1).transpose(-1, -2)
-        w = self.conv(w).transpose(-1, -2).unsqueeze(-1).tanh()
-        return x * (1.0 + w)
+        w = self.conv(w).transpose(-1, -2).unsqueeze(-1).sigmoid()
+        return x * w
 
 
 class CDStripRepDW(nn.Module):
-    """Center-Difference and Asymmetric Strip Re-parameterizable Depthwise Convolution.
+    """Multi-Scale and Asymmetric Strip Re-parameterizable Depthwise Convolution.
 
-    Combines a large square depthwise kernel, orthogonal strip kernels (1xk, kx1) for anisotropic leaf geometry,
-    a per-channel learnable center-difference 3x3 kernel for micro-lesion local contrast, and a batch-normalized
-    identity path during training. At inference (`fuse()`), all five branches fold analytically into a single kxk
-    depthwise convolution with zero extra latency or parameter overhead.
+    Combines a large square depthwise kernel (kxk), a local 3x3 depthwise kernel for lesion spots, orthogonal strip
+    kernels (1xk, kx1) for anisotropic leaf geometry, and a batch-normalized identity path during training. At
+    inference (`fuse()`), all five branches fold analytically into a single kxk depthwise convolution.
     """
 
-    def __init__(self, c: int, k: int = 5):
+    def __init__(self, c: int, k: int = 9):
         """Initialize CDStripRepDW module.
 
         Args:
@@ -2173,40 +2173,22 @@ class CDStripRepDW(nn.Module):
         self.c = c
         self.k = k
         self.dw_lk = Conv(c, c, k, 1, p, g=c, act=False)
+        self.dw_3x3 = Conv(c, c, 3, 1, 1, g=c, act=False)
         self.dw_h = Conv(c, c, (1, k), 1, (0, p), g=c, act=False)
         self.dw_v = Conv(c, c, (k, 1), 1, (p, 0), g=c, act=False)
-
-        self.cd_weight = nn.Parameter(torch.empty(c, 1, 3, 3))
-        nn.init.kaiming_uniform_(self.cd_weight, a=math.sqrt(5))
-        self.cd_theta = nn.Parameter(torch.zeros(c, 1, 1, 1))
-        self.cd_bn = nn.BatchNorm2d(c)
-
         self.id_bn = nn.BatchNorm2d(c)
+
         # Keep full Kaiming conv weights (healthy running_var) while weighting identity/primary paths smoothly at init
         nn.init.constant_(self.id_bn.weight, 0.7)
-        nn.init.constant_(self.dw_lk.bn.weight, 0.4)
-        nn.init.constant_(self.cd_bn.weight, 0.25)
+        nn.init.constant_(self.dw_lk.bn.weight, 0.35)
+        nn.init.constant_(self.dw_3x3.bn.weight, 0.35)
         nn.init.constant_(self.dw_h.bn.weight, 0.15)
         nn.init.constant_(self.dw_v.bn.weight, 0.15)
         self.act = nn.SiLU()
 
-    def _get_cd_kernel(self) -> torch.Tensor:
-        """Compute the effective 3x3 center-difference depthwise kernel in FP32-safe precision."""
-        w = self.cd_weight.float()
-        theta = torch.sigmoid(self.cd_theta.float())
-        w_sum = w.sum(dim=(2, 3), keepdim=True)
-        return (w - F.pad(theta * w_sum, (1, 1, 1, 1))).to(self.cd_weight.dtype)
-
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Run multi-branch depthwise extraction during training."""
-        y = (
-            self.dw_lk(x)
-            + self.dw_h(x)
-            + self.dw_v(x)
-            + self.cd_bn(F.conv2d(x, self._get_cd_kernel(), padding=1, groups=self.c))
-            + self.id_bn(x)
-        )
-        return self.act(y)
+        return self.act(self.dw_lk(x) + self.dw_3x3(x) + self.dw_h(x) + self.dw_v(x) + self.id_bn(x))
 
     def forward_fuse(self, x: torch.Tensor) -> torch.Tensor:
         """Run single-branch depthwise convolution after structural re-parameterization."""
@@ -2214,20 +2196,16 @@ class CDStripRepDW(nn.Module):
 
     @torch.no_grad()
     def fuse(self) -> None:
-        """Fold all parallel depthwise, strip, center-difference, and identity branches into one kxk Conv2d."""
+        """Fold all parallel kxk, 3x3, 1xk, kx1, and identity branches into one kxk depthwise Conv2d."""
         if hasattr(self, "conv"):
             return
         p = self.k // 2
         conv_lk = fuse_conv_and_bn(self.dw_lk.conv, self.dw_lk.bn) if hasattr(self.dw_lk, "bn") else self.dw_lk.conv
+        conv_3x3 = (
+            fuse_conv_and_bn(self.dw_3x3.conv, self.dw_3x3.bn) if hasattr(self.dw_3x3, "bn") else self.dw_3x3.conv
+        )
         conv_h = fuse_conv_and_bn(self.dw_h.conv, self.dw_h.bn) if hasattr(self.dw_h, "bn") else self.dw_h.conv
         conv_v = fuse_conv_and_bn(self.dw_v.conv, self.dw_v.bn) if hasattr(self.dw_v, "bn") else self.dw_v.conv
-
-        w_cd = self._get_cd_kernel()
-        cd_conv = nn.Conv2d(self.c, self.c, 3, 1, 1, groups=self.c, bias=False).to(
-            device=conv_lk.weight.device, dtype=conv_lk.weight.dtype
-        )
-        cd_conv.weight.data.copy_(w_cd)
-        fused_cd = fuse_conv_and_bn(cd_conv, self.cd_bn)
 
         id_conv = nn.Conv2d(self.c, self.c, 1, 1, 0, groups=self.c, bias=False).to(
             device=conv_lk.weight.device, dtype=conv_lk.weight.dtype
@@ -2238,15 +2216,15 @@ class CDStripRepDW(nn.Module):
         w = conv_lk.weight.data.clone()
         b = conv_lk.bias.data.clone()
 
+        pad_3 = p - 1
+        w += F.pad(conv_3x3.weight.data, (pad_3, pad_3, pad_3, pad_3))
+        b += conv_3x3.bias.data
+
         w[:, :, p : p + 1, :] += conv_h.weight.data
         b += conv_h.bias.data
 
         w[:, :, :, p : p + 1] += conv_v.weight.data
         b += conv_v.bias.data
-
-        pad_cd = p - 1
-        w += F.pad(fused_cd.weight.data, (pad_cd, pad_cd, pad_cd, pad_cd))
-        b += fused_cd.bias.data
 
         w[:, :, p : p + 1, p : p + 1] += fused_id.weight.data
         b += fused_id.bias.data
@@ -2255,7 +2233,7 @@ class CDStripRepDW(nn.Module):
         conv_lk.bias.data.copy_(b)
         self.conv = conv_lk
 
-        del self.dw_lk, self.dw_h, self.dw_v, self.cd_weight, self.cd_theta, self.cd_bn, self.id_bn
+        del self.dw_lk, self.dw_3x3, self.dw_h, self.dw_v, self.id_bn
 
 
 class ADLiteBottleneck(nn.Module):

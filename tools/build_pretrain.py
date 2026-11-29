@@ -72,12 +72,14 @@ def decompose_bottleneck_to_adlite(t_bn: Bottleneck, s_bn: ADLiteBottleneck) -> 
             s_bn.rep_dw.dw_lk.conv.weight[:, :, pad : pad + 5, pad : pad + 5].mul_(0.3).add_(
                 (0.7 * k_norm).to(s_bn.rep_dw.dw_lk.conv.weight.dtype)
             )
-        cd_patch = k_diag[:, :, 1:4, 1:4]
-        cd_norm = cd_patch * (s_bn.rep_dw.cd_weight.std() / (cd_patch.std() + 1e-6))
-        s_bn.rep_dw.cd_weight.mul_(0.3).add_((0.7 * cd_norm).to(s_bn.rep_dw.cd_weight.dtype))
+        patch_3 = k_diag[:, :, 1:4, 1:4]
+        norm_3 = patch_3 * (s_bn.rep_dw.dw_3x3.conv.weight.std() / (patch_3.std() + 1e-6))
+        s_bn.rep_dw.dw_3x3.conv.weight.mul_(0.3).add_((0.7 * norm_3).to(s_bn.rep_dw.dw_3x3.conv.weight.dtype))
 
-        # 3. Identity-centered ECA gate (0 -> 1.0 + tanh(0) = 1.0 exact pass-through)
+        # 3. Non-expansive ECA gate initialized smoothly at sigmoid(1.0) = 0.731
         s_bn.eca.conv.weight.zero_()
+        if s_bn.eca.conv.bias is not None:
+            s_bn.eca.conv.bias.fill_(1.0)
 
 
 def apply_analytical_init(teacher: DetectionModel, student: DetectionModel) -> int:
@@ -208,10 +210,17 @@ def build_pretrain(
             hooks.append(teacher.model[idx].register_forward_hook(lambda m, inp, out, k=idx: t_feats.__setitem__(k, out)))
             hooks.append(student.model[idx].register_forward_hook(lambda m, inp, out, k=idx: s_feats.__setitem__(k, out)))
 
-        # Phase 1 (first 75% epochs): train only C3k2_ADLite blocks; Phase 2 (last 25%): fine-tune full student
+        # Emphasize final neck outputs (16, 19, 22) that feed directly into Detect head
+        head_inputs = set(student.model[-1].f) if isinstance(student.model[-1].f, list) else set()
+        stage_weights = {k: (2.0 if k in head_inputs else 1.0) for k in align_indices}
+        w_total = sum(stage_weights.values())
+
+        # Phase 1 (first 75% epochs): train only C3k2_ADLite blocks; Phase 2 (last 25%): fine-tune mid/deep student
         phase1_epochs = max(int(epochs * 0.75), 1)
-        for i, m in enumerate(student.model):
+        student.eval()
+        for m in student.model:
             req = isinstance(m, C3k2_ADLite)
+            m.train(req)
             for p in m.parameters():
                 p.requires_grad_(req)
 
@@ -222,10 +231,12 @@ def build_pretrain(
         try:
             for epoch in range(epochs):
                 if epoch == phase1_epochs:
-                    LOGGER.info("Unfreezing full student backbone/neck for end-to-end alignment...")
+                    LOGGER.info("Unfreezing mid/deep backbone and neck (preserving early P1-P3 and Detect head)...")
+                    first_adlite = min(align_indices)
                     for i, m in enumerate(student.model):
-                        # Keep final Detect head frozen to preserve exact COCO box/cls calibration
-                        req = i < len(student.model) - 1
+                        # Keep early P1-P3 camera-invariant layers (< first_adlite) and final Detect head frozen & eval!
+                        req = first_adlite <= i < len(student.model) - 1
+                        m.train(req)
                         for p in m.parameters():
                             p.requires_grad_(req)
                     optimizer = torch.optim.AdamW(
@@ -247,8 +258,9 @@ def build_pretrain(
                     optimizer.zero_grad(set_to_none=True)
                     with torch.amp.autocast(dev.type, enabled=(dev.type == "cuda")):
                         _ = student(imgs)
-                        loss = sum(normalized_feat_loss(s_feats[k], t_feats[k]) for k in align_indices) / len(
-                            align_indices
+                        loss = (
+                            sum(stage_weights[k] * normalized_feat_loss(s_feats[k], t_feats[k]) for k in align_indices)
+                            / w_total
                         )
 
                     scaler.scale(loss).backward()
