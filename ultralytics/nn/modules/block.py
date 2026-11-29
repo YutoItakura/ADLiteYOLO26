@@ -2153,14 +2153,15 @@ class ECAGate(nn.Module):
 
 
 class CDStripRepDW(nn.Module):
-    """Multi-Scale and Asymmetric Strip Re-parameterizable Depthwise Convolution.
+    """Multi-Scale, Center-Difference, and Asymmetric Strip Re-parameterizable Depthwise Convolution.
 
-    Combines a large square depthwise kernel (kxk), a local 3x3 depthwise kernel for lesion spots, orthogonal strip
-    kernels (1xk, kx1) for anisotropic leaf geometry, and a batch-normalized identity path during training. At
-    inference (`fuse()`), all five branches fold analytically into a single kxk depthwise convolution.
+    Combines a large square depthwise kernel (kxk), a local 3x3 depthwise kernel, a per-channel learnable 3x3
+    center-difference kernel for subtle micro-lesion contrast (e.g. Apple-Scab), orthogonal strip kernels (1xk, kx1)
+    for anisotropic leaf geometry, and a batch-normalized identity path during training. At inference (`fuse()`), all
+    six branches fold analytically into a single kxk depthwise convolution with zero extra latency or parameter cost.
     """
 
-    def __init__(self, c: int, k: int = 9):
+    def __init__(self, c: int, k: int = 7):
         """Initialize CDStripRepDW module.
 
         Args:
@@ -2176,19 +2177,40 @@ class CDStripRepDW(nn.Module):
         self.dw_3x3 = Conv(c, c, 3, 1, 1, g=c, act=False)
         self.dw_h = Conv(c, c, (1, k), 1, (0, p), g=c, act=False)
         self.dw_v = Conv(c, c, (k, 1), 1, (p, 0), g=c, act=False)
+
+        self.cd_weight = nn.Parameter(torch.empty(c, 1, 3, 3))
+        nn.init.kaiming_uniform_(self.cd_weight, a=math.sqrt(5))
+        self.cd_theta = nn.Parameter(torch.zeros(c, 1, 1, 1))
+        self.cd_bn = nn.BatchNorm2d(c)
+
         self.id_bn = nn.BatchNorm2d(c)
 
-        # Keep full Kaiming conv weights (healthy running_var) while weighting identity/primary paths smoothly at init
         nn.init.constant_(self.id_bn.weight, 0.7)
-        nn.init.constant_(self.dw_lk.bn.weight, 0.35)
-        nn.init.constant_(self.dw_3x3.bn.weight, 0.35)
+        nn.init.constant_(self.dw_lk.bn.weight, 0.3)
+        nn.init.constant_(self.dw_3x3.bn.weight, 0.3)
+        nn.init.constant_(self.cd_bn.weight, 0.25)
         nn.init.constant_(self.dw_h.bn.weight, 0.15)
         nn.init.constant_(self.dw_v.bn.weight, 0.15)
         self.act = nn.SiLU()
 
+    def _get_cd_kernel(self) -> torch.Tensor:
+        """Compute the effective 3x3 center-difference depthwise kernel in FP32-safe precision."""
+        w = self.cd_weight.float()
+        theta = torch.sigmoid(self.cd_theta.float())
+        w_sum = w.sum(dim=(2, 3), keepdim=True)
+        return (w - F.pad(theta * w_sum, (1, 1, 1, 1))).to(self.cd_weight.dtype)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Run multi-branch depthwise extraction during training."""
-        return self.act(self.dw_lk(x) + self.dw_3x3(x) + self.dw_h(x) + self.dw_v(x) + self.id_bn(x))
+        y = (
+            self.dw_lk(x)
+            + self.dw_3x3(x)
+            + self.dw_h(x)
+            + self.dw_v(x)
+            + self.cd_bn(F.conv2d(x, self._get_cd_kernel(), padding=1, groups=self.c))
+            + self.id_bn(x)
+        )
+        return self.act(y)
 
     def forward_fuse(self, x: torch.Tensor) -> torch.Tensor:
         """Run single-branch depthwise convolution after structural re-parameterization."""
@@ -2196,7 +2218,7 @@ class CDStripRepDW(nn.Module):
 
     @torch.no_grad()
     def fuse(self) -> None:
-        """Fold all parallel kxk, 3x3, 1xk, kx1, and identity branches into one kxk depthwise Conv2d."""
+        """Fold all parallel kxk, 3x3, center-difference, 1xk, kx1, and identity branches into one kxk Conv2d."""
         if hasattr(self, "conv"):
             return
         p = self.k // 2
@@ -2206,6 +2228,13 @@ class CDStripRepDW(nn.Module):
         )
         conv_h = fuse_conv_and_bn(self.dw_h.conv, self.dw_h.bn) if hasattr(self.dw_h, "bn") else self.dw_h.conv
         conv_v = fuse_conv_and_bn(self.dw_v.conv, self.dw_v.bn) if hasattr(self.dw_v, "bn") else self.dw_v.conv
+
+        w_cd = self._get_cd_kernel()
+        cd_conv = nn.Conv2d(self.c, self.c, 3, 1, 1, groups=self.c, bias=False).to(
+            device=conv_lk.weight.device, dtype=conv_lk.weight.dtype
+        )
+        cd_conv.weight.data.copy_(w_cd)
+        fused_cd = fuse_conv_and_bn(cd_conv, self.cd_bn)
 
         id_conv = nn.Conv2d(self.c, self.c, 1, 1, 0, groups=self.c, bias=False).to(
             device=conv_lk.weight.device, dtype=conv_lk.weight.dtype
@@ -2217,8 +2246,8 @@ class CDStripRepDW(nn.Module):
         b = conv_lk.bias.data.clone()
 
         pad_3 = p - 1
-        w += F.pad(conv_3x3.weight.data, (pad_3, pad_3, pad_3, pad_3))
-        b += conv_3x3.bias.data
+        w += F.pad(conv_3x3.weight.data + fused_cd.weight.data, (pad_3, pad_3, pad_3, pad_3))
+        b += conv_3x3.bias.data + fused_cd.bias.data
 
         w[:, :, p : p + 1, :] += conv_h.weight.data
         b += conv_h.bias.data
@@ -2233,28 +2262,28 @@ class CDStripRepDW(nn.Module):
         conv_lk.bias.data.copy_(b)
         self.conv = conv_lk
 
-        del self.dw_lk, self.dw_3x3, self.dw_h, self.dw_v, self.id_bn
+        del self.dw_lk, self.dw_3x3, self.dw_h, self.dw_v, self.cd_weight, self.cd_theta, self.cd_bn, self.id_bn
 
 
 class ADLiteBottleneck(nn.Module):
-    """Split/Concat-free Rep-DW Bottleneck (`cv1 -> CDStripRepDW -> cv2 -> ECAGate`) for minimal MAC."""
+    """Inverted Rep-DW Bottleneck (`cv1(expand) -> CDStripRepDW -> cv2(project) -> ECAGate`) with Rank-2 transfer."""
 
     def __init__(
         self,
         c1: int,
         c2: int,
         shortcut: bool = True,
-        k: int = 5,
-        e: float = 0.5,
+        k: int = 7,
+        e: float = 2.0,
     ):
-        """Initialize ADLiteBottleneck with full-channel contiguous `CDStripRepDW` and `Bottleneck`-aligned names.
+        """Initialize Inverted ADLiteBottleneck with expanded hidden dimension for high-rank spatial-chromatic mixing.
 
         Args:
             c1 (int): Input channels.
             c2 (int): Output channels.
             shortcut (bool): Whether to use residual shortcut connection when `c1 == c2`.
             k (int): Odd kernel size for `CDStripRepDW`.
-            e (float): Hidden channel ratio matching YOLO26 `Bottleneck` (`0.5` in shallow, `1.0` inside `ADLiteC3k`).
+            e (float): Inverted hidden expansion ratio (`2.0` inside `ADLiteC3k` for Rank-2 DC + edge capacity).
         """
         super().__init__()
         c_ = max(int(c2 * e), 8)
@@ -2265,77 +2294,110 @@ class ADLiteBottleneck(nn.Module):
         self.add = shortcut and c1 == c2
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Run contiguous channel mixing and multi-scale re-parameterizable depthwise filtering without split/concat."""
+        """Run contiguous inverted channel expansion, multi-scale + center-difference DW, and projection."""
         y = self.eca(self.cv2(self.rep_dw(self.cv1(x))))
         return x + y if self.add else y
 
     @torch.no_grad()
     def load_from_bottleneck(self, src_bn: Bottleneck) -> int:
-        """Project pretrained dense 3x3 `Bottleneck` weights into `cv1`, `rep_dw` (all 4 branches), `cv2`, and `eca`."""
-        w1 = src_bn.cv1.conv.weight.detach().float()  # (c_, c1, 3, 3)
-        w2 = src_bn.cv2.conv.weight.detach().float()  # (c2, c_, 3, 3)
-        if w1.shape[:2] != self.cv1.conv.weight.shape[:2] or w2.shape[:2] != self.cv2.conv.weight.shape[:2]:
+        """Decompose dense 3x3 `Bottleneck` via Rank-2 (DC + Zero-Mean Residual SVD) into inverted channels."""
+        w1 = src_bn.cv1.conv.weight.detach().float().cpu()  # (c_t, c1, 3, 3)
+        w2 = src_bn.cv2.conv.weight.detach().float().cpu()  # (c2, c_t, 3, 3)
+        c_t, c1 = w1.shape[:2]
+        c2 = w2.shape[0]
+        c_s = self.cv1.conv.out_channels
+        if c1 != self.cv1.conv.in_channels or c2 != self.cv2.conv.out_channels:
             return 0
 
         dev, dtype = self.cv1.conv.weight.device, self.cv1.conv.weight.dtype
-        c_ = w1.shape[0]
-
-        # 1. Sign-consistent Rank-1 Kronecker-SVD of cv1 (c_, c1, 3, 3) -> 1x1 `cv1` + 3x3 spatial `dw1_3`
-        u1, s1, vh1 = torch.linalg.svd(w1.cpu().flatten(2), full_matrices=False)
-        sign1 = torch.where(vh1[:, 0, :].sum(dim=-1, keepdim=True) >= 0, 1.0, -1.0)
-        cv1_w = (u1[:, :, 0] * sign1 * s1[:, 0:1]).unsqueeze(-1).unsqueeze(-1)
-        dw1_3 = (vh1[:, 0, :] * sign1).view(c_, 1, 3, 3)
-
-        # 2. Sign-consistent Rank-1 Kronecker-SVD of cv2 (c2, c_, 3, 3) -> 3x3 spatial `dw2_3` + 1x1 `cv2`
-        u2, s2, vh2 = torch.linalg.svd(w2.cpu().permute(1, 0, 2, 3).flatten(2), full_matrices=False)
-        sign2 = torch.where(vh2[:, 0, :].sum(dim=-1, keepdim=True) >= 0, 1.0, -1.0)
-        cv2_w = (u2[:, :, 0] * sign2 * s2[:, 0:1]).transpose(0, 1).unsqueeze(-1).unsqueeze(-1)
-        dw2_3 = (vh2[:, 0, :] * sign2).view(c_, 1, 3, 3)
-
-        self.cv1.conv.weight.copy_(cv1_w.to(device=dev, dtype=dtype))
-        self.cv1.bn.load_state_dict(src_bn.cv1.bn.state_dict())
-        self.cv2.conv.weight.copy_(cv2_w.to(device=dev, dtype=dtype))
-        self.cv2.bn.load_state_dict(src_bn.cv2.bn.state_dict())
-
-        # 3. Compose 2-layer 5x5 spatial filter (dw2_3 * dw1_3) and project into all 4 `CDStripRepDW` spatial branches
-        idx = torch.arange(c_)
-        imp = torch.zeros(c_, c_, 9, 9)
-        imp[idx, idx, 4, 4] = 1.0
-        k5 = F.conv2d(F.conv2d(imp, dw1_3, padding=1, groups=c_), dw2_3, padding=1, groups=c_)[idx, idx].unsqueeze(1)[
-            :, :, 2:7, 2:7
-        ]
 
         def _norm_like(src_k: torch.Tensor, ref_param: torch.Tensor) -> torch.Tensor:
             return (src_k * (ref_param.float().cpu().std() / (src_k.std() + 1e-6))).to(device=dev, dtype=dtype)
+
+        # Copy exact cv2.bn when output channels match (`c2 == c2`)
+        self.cv2.bn.load_state_dict(src_bn.cv2.bn.state_dict())
+
+        # Case A: Inverted 2x expansion (`c_s == 2 * c_t`) -> Exact Rank-2 (DC + Zero-Mean Edge SVD)
+        if c_s == 2 * c_t:
+            # 1) First half [0 : c_t]: Exact DC spatial sum + exact teacher `cv1.bn`!
+            w1_dc = w1.sum(dim=(2, 3), keepdim=True)  # (c_t, c1, 1, 1)
+            w2_dc = w2.sum(dim=(2, 3), keepdim=True)  # (c2, c_t, 1, 1)
+
+            # 2) Second half [c_t : 2*c_t]: Zero-mean spatial derivative SVD (`w - w_mean`) for lesion contrast!
+            w1_res = (w1 - w1.mean(dim=(2, 3), keepdim=True)).flatten(2)  # (c_t, c1, 9)
+            u1, s1, vh1 = torch.linalg.svd(w1_res, full_matrices=False)
+            w1_edge = (u1[:, :, 0] * s1[:, 0:1]).unsqueeze(-1).unsqueeze(-1)  # (c_t, c1, 1, 1)
+            dw1_edge = vh1[:, 0, :].view(c_t, 1, 3, 3)
+
+            w2_res = (w2 - w2.mean(dim=(2, 3), keepdim=True)).permute(1, 0, 2, 3).flatten(2)  # (c_t, c2, 9)
+            u2, s2, vh2 = torch.linalg.svd(w2_res, full_matrices=False)
+            w2_edge = (u2[:, :, 0] * s2[:, 0:1]).transpose(0, 1).unsqueeze(-1).unsqueeze(-1)  # (c2, c_t, 1, 1)
+            dw2_edge = vh2[:, 0, :].view(c_t, 1, 3, 3)
+
+            self.cv1.conv.weight[:c_t].copy_(w1_dc.to(device=dev, dtype=dtype))
+            self.cv1.conv.weight[c_t:].copy_(w1_edge.to(device=dev, dtype=dtype))
+            for attr in ("weight", "bias", "running_mean", "running_var"):
+                src_v = getattr(src_bn.cv1.bn, attr).detach()
+                dst_v = getattr(self.cv1.bn, attr)
+                dst_v[:c_t].copy_(src_v)
+                if attr == "running_var":
+                    dst_v[c_t:].copy_(src_v)
+                elif attr == "weight":
+                    dst_v[c_t:].copy_(0.5 * src_v)
+                else:
+                    dst_v[c_t:].zero_()
+
+            self.cv2.conv.weight[:, :c_t].copy_(w2_dc.to(device=dev, dtype=dtype))
+            self.cv2.conv.weight[:, c_t:].copy_(w2_edge.to(device=dev, dtype=dtype))
+
+            # Spatial templates for all 2*c_t channels
+            idx = torch.arange(c_t)
+            imp = torch.zeros(c_t, c_t, 9, 9)
+            imp[idx, idx, 4, 4] = 1.0
+            d1_dc = w1[idx, idx % c1].unsqueeze(1)
+            d2_dc = w2[idx % c2, idx].unsqueeze(1)
+            eff_dc = F.conv2d(F.conv2d(imp, d1_dc, padding=1, groups=c_t), d2_dc, padding=1, groups=c_t)
+            eff_edge = F.conv2d(F.conv2d(imp, dw1_edge, padding=1, groups=c_t), dw2_edge, padding=1, groups=c_t)
+            k5_dc = eff_dc[idx, idx].unsqueeze(1)[:, :, 2:7, 2:7]
+            k5_edge = eff_edge[idx, idx].unsqueeze(1)[:, :, 2:7, 2:7]
+            k5_all = torch.cat((k5_dc, k5_edge), dim=0)
+            k3_all = torch.cat((d1_dc, dw1_edge), dim=0)
+        else:
+            # Case B: Equal hidden channels (`c_s == c_t`)
+            self.cv1.conv.weight.copy_(w1.sum(dim=(2, 3), keepdim=True).to(device=dev, dtype=dtype))
+            self.cv1.bn.load_state_dict(src_bn.cv1.bn.state_dict())
+            self.cv2.conv.weight.copy_(w2.sum(dim=(2, 3), keepdim=True).to(device=dev, dtype=dtype))
+            idx = torch.arange(c_s)
+            imp = torch.zeros(c_s, c_s, 9, 9)
+            imp[idx, idx, 4, 4] = 1.0
+            k3_all = w1[idx, idx % c1].unsqueeze(1)
+            d2 = w2[idx % c2, idx].unsqueeze(1)
+            eff = F.conv2d(F.conv2d(imp, k3_all, padding=1, groups=c_s), d2, padding=1, groups=c_s)
+            k5_all = eff[idx, idx].unsqueeze(1)[:, :, 2:7, 2:7]
 
         pad = (self.rep_dw.k - 5) // 2
         if pad >= 0:
             self.rep_dw.dw_lk.conv.weight.mul_(0.15)
             self.rep_dw.dw_lk.conv.weight[:, :, pad : pad + 5, pad : pad + 5].add_(
-                0.85 * _norm_like(k5, self.rep_dw.dw_lk.conv.weight)
+                0.85 * _norm_like(k5_all, self.rep_dw.dw_lk.conv.weight)
             )
-        self.rep_dw.dw_3x3.conv.weight.copy_(_norm_like(dw1_3, self.rep_dw.dw_3x3.conv.weight))
+        self.rep_dw.dw_3x3.conv.weight.copy_(_norm_like(k3_all, self.rep_dw.dw_3x3.conv.weight))
+        self.rep_dw.cd_weight.copy_(_norm_like(k3_all, self.rep_dw.cd_weight))
 
         h_proj = self.rep_dw.dw_lk.conv.weight.detach().float().cpu().mean(dim=2, keepdim=True)
         v_proj = self.rep_dw.dw_lk.conv.weight.detach().float().cpu().mean(dim=3, keepdim=True)
         self.rep_dw.dw_h.conv.weight.mul_(0.15).add_(0.85 * _norm_like(h_proj, self.rep_dw.dw_h.conv.weight))
         self.rep_dw.dw_v.conv.weight.mul_(0.15).add_(0.85 * _norm_like(v_proj, self.rep_dw.dw_v.conv.weight))
 
-        # Calibrate identity BN to post-SiLU statistics and smooth pass-through ECA
-        self.rep_dw.id_bn.running_mean.fill_(0.25)
-        self.rep_dw.id_bn.running_var.fill_(0.50)
-        nn.init.constant_(self.rep_dw.id_bn.weight, 0.75)
-        nn.init.zeros_(self.rep_dw.id_bn.bias)
         nn.init.zeros_(self.eca.conv.weight)
         if self.eca.conv.bias is not None:
-            nn.init.constant_(self.eca.conv.bias, 2.0)
+            nn.init.constant_(self.eca.conv.bias, 1.5)
 
-        # Count non-intersected state_dict entries populated by this projection (2 convs + 4*(1+5) dw + 5 id_bn + 2 eca)
-        return 33
+        return 44 if c_s == 2 * c_t else 40
 
 
 class ADLiteC3k(C3):
-    """CSP sub-block stacking split/concat-free `ADLiteBottleneck` modules with large re-parameterizable kernels."""
+    """CSP sub-block stacking inverted `ADLiteBottleneck` modules (`e=2.0`, `k=7`)."""
 
     def __init__(
         self,
@@ -2345,7 +2407,7 @@ class ADLiteC3k(C3):
         shortcut: bool = True,
         g: int = 1,
         e: float = 0.5,
-        k: int = 9,
+        k: int = 7,
     ):
         """Initialize ADLiteC3k module.
 
@@ -2355,16 +2417,16 @@ class ADLiteC3k(C3):
             n (int): Number of `ADLiteBottleneck` blocks.
             shortcut (bool): Whether to use shortcut connections.
             g (int): Kept for `C3` signature compatibility.
-            e (float): Hidden channel expansion ratio.
+            e (float): Hidden channel expansion ratio of C3 container.
             k (int): Odd kernel size for `CDStripRepDW`.
         """
         super().__init__(c1, c2, n, shortcut, g, e)
         c_ = int(c2 * e)
-        self.m = nn.Sequential(*(ADLiteBottleneck(c_, c_, shortcut=shortcut, k=k, e=1.0) for _ in range(n)))
+        self.m = nn.Sequential(*(ADLiteBottleneck(c_, c_, shortcut=shortcut, k=k, e=2.0) for _ in range(n)))
 
 
 class C3k2_ADLite(C2f):
-    """Scale-decoupled `C3k2` replacement using split/concat-free `ADLiteBottleneck` and `ADLiteC3k`."""
+    """Scale-decoupled `C3k2` replacement using inverted `ADLiteBottleneck` and `ADLiteC3k`."""
 
     def __init__(
         self,
@@ -2377,7 +2439,7 @@ class C3k2_ADLite(C2f):
         g: int = 1,
         shortcut: bool = True,
         k_s: int = 5,
-        k_d: int = 9,
+        k_d: int = 7,
     ):
         """Initialize C3k2_ADLite module.
 
@@ -2396,13 +2458,13 @@ class C3k2_ADLite(C2f):
         super().__init__(c1, c2, n, shortcut, g, e)
         self.m = nn.ModuleList(
             nn.Sequential(
-                ADLiteBottleneck(self.c, self.c, shortcut=shortcut, k=k_d, e=0.5),
+                ADLiteBottleneck(self.c, self.c, shortcut=shortcut, k=k_d, e=1.0),
                 PSABlock(self.c, attn_ratio=0.5, num_heads=max(self.c // 64, 1)),
             )
             if attn
             else ADLiteC3k(self.c, self.c, 2, shortcut=shortcut, g=g, k=k_d)
             if c3k
-            else ADLiteBottleneck(self.c, self.c, shortcut=shortcut, k=k_s, e=0.5)
+            else ADLiteBottleneck(self.c, self.c, shortcut=shortcut, k=k_s, e=1.0)
             for _ in range(n)
         )
 
