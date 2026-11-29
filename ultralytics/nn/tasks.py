@@ -43,6 +43,8 @@ from ultralytics.nn.modules import (
     C3Ghost,
     C3k2,
     C3k2_ADLite,
+    C3k2_light,
+    C3k_light,
     C3x,
     CBFuse,
     CBLinear,
@@ -54,6 +56,7 @@ from ultralytics.nn.modules import (
     ConvTranspose,
     Depth,
     Detect,
+    DWBottleneck,
     DWConv,
     DWConvTranspose2d,
     Focus,
@@ -371,7 +374,7 @@ class BaseModel(torch.nn.Module):
         len_updated_csd = len(updated_csd) + cls_remapped
         if hasattr(model, "model") and hasattr(self, "model") and not (self.is_fused() or getattr(model, "is_fused", lambda: False)()):
             for s_m, d_m in zip(model.model, self.model):
-                if type(s_m) is C3k2 and isinstance(d_m, C3k2_ADLite):
+                if type(s_m) is C3k2 and isinstance(d_m, (C3k2_ADLite, C3k2_light)):
                     len_updated_csd += d_m.load_from_c3k2(s_m)
             len_updated_csd = min(len_updated_csd, len(self.state_dict()))
         first_conv = "model.0.conv.weight"  # hard-coded to yolo models, mostly used to boost multi-channel training
@@ -2113,8 +2116,11 @@ def parse_model(d, ch, verbose=True):
             C2f,
             C3k2,
             C3k2_ADLite,
+            C3k2_light,
             ADLiteBottleneck,
             ADLiteC3k,
+            DWBottleneck,
+            C3k_light,
             RepNCSPELAN4,
             ELAN1,
             ADown,
@@ -2142,7 +2148,9 @@ def parse_model(d, ch, verbose=True):
             C2f,
             C3k2,
             C3k2_ADLite,
+            C3k2_light,
             ADLiteC3k,
+            C3k_light,
             C2fAttn,
             C3,
             C3TR,
@@ -2188,7 +2196,7 @@ def parse_model(d, ch, verbose=True):
             if m in repeat_modules:
                 args.insert(2, n)  # number of repeats
                 n = 1
-            if m in {C3k2, C3k2_ADLite}:  # for M/L/X sizes
+            if m in {C3k2, C3k2_ADLite, C3k2_light}:  # for M/L/X sizes
                 legacy = False
                 if scale in {"m", "l", "x"}:
                     args[3:4] = [True]  # slice assignment also supplies c3k when the YAML omits it

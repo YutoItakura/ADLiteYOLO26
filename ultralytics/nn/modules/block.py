@@ -42,11 +42,14 @@ __all__ = (
     "C3Ghost",
     "C3k2",
     "C3k2_ADLite",
+    "C3k2_light",
+    "C3k_light",
     "C3x",
     "CBFuse",
     "CBLinear",
     "CDStripRepDW",
     "ContrastiveHead",
+    "DWBottleneck",
     "ECAGate",
     "GhostBottleneck",
     "HGBlock",
@@ -2426,6 +2429,140 @@ class C3k2_ADLite(C2f):
                         transferred += db.load_from_bottleneck(sb)
             elif isinstance(s_blk, nn.Sequential) and isinstance(d_blk, nn.Sequential):
                 if isinstance(s_blk[0], Bottleneck) and isinstance(d_blk[0], ADLiteBottleneck):
+                    transferred += d_blk[0].load_from_bottleneck(s_blk[0])
+        return transferred
+
+
+class DWBottleneck(nn.Module):
+    """Lightweight bottleneck with `1x1 Conv -> 3x3 DWConv -> 1x1 Conv` depthwise-separable structure."""
+
+    def __init__(self, c1: int, c2: int, shortcut: bool = True, k: int = 3, e: float = 0.5):
+        """Initialize DWBottleneck module.
+
+        Args:
+            c1 (int): Input channels.
+            c2 (int): Output channels.
+            shortcut (bool): Whether to use shortcut connection when `c1 == c2`.
+            k (int): Kernel size of the middle depthwise convolution.
+            e (float): Hidden channel expansion ratio.
+        """
+        super().__init__()
+        c_ = int(c2 * e)
+        self.cv1 = Conv(c1, c_, 1, 1)
+        self.dw = DWConv(c_, c_, k, 1)
+        self.cv2 = Conv(c_, c2, 1, 1)
+        self.add = shortcut and c1 == c2
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply `1x1 Conv -> 3x3 DWConv -> 1x1 Conv` with optional residual shortcut."""
+        y = self.cv2(self.dw(self.cv1(x)))
+        return x + y if self.add else y
+
+    @torch.no_grad()
+    def load_from_bottleneck(self, src_bn: Bottleneck) -> int:
+        """Decompose a pretrained 3x3 `Bottleneck` into `cv1`, `dw`, and `cv2` (`cv1.bn`/`cv2.bn` match directly)."""
+        w1 = src_bn.cv1.conv.weight.detach().float().cpu()  # (c_, c1, 3, 3)
+        w2 = src_bn.cv2.conv.weight.detach().float().cpu()  # (c2, c_, 3, 3)
+        c_, c1 = w1.shape[:2]
+        c2 = w2.shape[0]
+        if (c_, c1) != self.cv1.conv.weight.shape[:2] or (c2, c_) != self.cv2.conv.weight.shape[:2]:
+            return 0
+
+        dev, dtype = self.cv1.conv.weight.device, self.cv1.conv.weight.dtype
+
+        def _norm_like(src_k: torch.Tensor, ref_param: torch.Tensor) -> torch.Tensor:
+            return (src_k * (ref_param.float().cpu().std() / (src_k.std() + 1e-6))).to(device=dev, dtype=dtype)
+
+        # Preserve DC channel mixing so pretrained `cv1.bn` and `cv2.bn` stay calibrated
+        self.cv1.conv.weight.copy_(w1.sum(dim=(2, 3), keepdim=True).to(device=dev, dtype=dtype))
+        self.cv2.conv.weight.copy_(w2.sum(dim=(2, 3), keepdim=True).to(device=dev, dtype=dtype))
+
+        idx = torch.arange(c_)
+        center = torch.zeros_like(self.dw.conv.weight, device="cpu", dtype=torch.float32)
+        p = self.dw.conv.kernel_size[0] // 2
+        center[:, 0, p, p] = 1.0
+        k3 = w1[idx, idx % c1].unsqueeze(1)
+        if k3.shape[-1] == self.dw.conv.kernel_size[0]:
+            w_dw = 0.7 * _norm_like(center, self.dw.conv.weight) + 0.3 * _norm_like(k3, self.dw.conv.weight)
+            self.dw.conv.weight.copy_(w_dw)
+        else:
+            self.dw.conv.weight.copy_(_norm_like(center, self.dw.conv.weight))
+
+        return 8
+
+
+class C3k_light(C3):
+    """CSP sub-block stacking `DWBottleneck` modules (`1x1 Conv -> 3x3 DWConv -> 1x1 Conv`)."""
+
+    def __init__(self, c1: int, c2: int, n: int = 1, shortcut: bool = True, g: int = 1, e: float = 0.5, k: int = 3):
+        """Initialize C3k_light module.
+
+        Args:
+            c1 (int): Input channels.
+            c2 (int): Output channels.
+            n (int): Number of `DWBottleneck` blocks.
+            shortcut (bool): Whether to use shortcut connections.
+            g (int): Kept for `C3` signature compatibility.
+            e (float): Hidden channel expansion ratio.
+            k (int): Kernel size for `DWBottleneck` depthwise conv.
+        """
+        super().__init__(c1, c2, n, shortcut, g, e)
+        c_ = int(c2 * e)
+        self.m = nn.Sequential(*(DWBottleneck(c_, c_, shortcut=shortcut, k=k, e=1.0) for _ in range(n)))
+
+
+class C3k2_light(C2f):
+    """Lightweight `C3k2` replacement using `DWBottleneck` and `C3k_light` (`1x1 Conv + 3x3 DWConv + 1x1 Conv`)."""
+
+    def __init__(
+        self,
+        c1: int,
+        c2: int,
+        n: int = 1,
+        c3k: bool = False,
+        e: float = 0.5,
+        attn: bool = False,
+        g: int = 1,
+        shortcut: bool = True,
+    ):
+        """Initialize C3k2_light module.
+
+        Args:
+            c1 (int): Input channels.
+            c2 (int): Output channels.
+            n (int): Number of blocks.
+            c3k (bool): Whether to use `C3k_light` blocks.
+            e (float): Hidden channel expansion ratio.
+            attn (bool): Whether to pair `DWBottleneck` with `PSABlock` attention.
+            g (int): Groups argument kept for `C3k2` drop-in compatibility.
+            shortcut (bool): Whether to use shortcut connections.
+        """
+        super().__init__(c1, c2, n, shortcut, g, e)
+        self.m = nn.ModuleList(
+            nn.Sequential(
+                DWBottleneck(self.c, self.c, shortcut=shortcut, k=3, e=0.5),
+                PSABlock(self.c, attn_ratio=0.5, num_heads=max(self.c // 64, 1)),
+            )
+            if attn
+            else C3k_light(self.c, self.c, 2, shortcut=shortcut, g=g, k=3)
+            if c3k
+            else DWBottleneck(self.c, self.c, shortcut=shortcut, k=3, e=0.5)
+            for _ in range(n)
+        )
+
+    @torch.no_grad()
+    def load_from_c3k2(self, src_c3k2: C3k2) -> int:
+        """Decompose and transfer all inner `Bottleneck` blocks from a pretrained `C3k2` module."""
+        transferred = 0
+        for s_blk, d_blk in zip(src_c3k2.m, self.m):
+            if isinstance(s_blk, Bottleneck) and isinstance(d_blk, DWBottleneck):
+                transferred += d_blk.load_from_bottleneck(s_blk)
+            elif isinstance(s_blk, C3k) and isinstance(d_blk, C3k_light):
+                for sb, db in zip(s_blk.m, d_blk.m):
+                    if isinstance(sb, Bottleneck) and isinstance(db, DWBottleneck):
+                        transferred += db.load_from_bottleneck(sb)
+            elif isinstance(s_blk, nn.Sequential) and isinstance(d_blk, nn.Sequential):
+                if isinstance(s_blk[0], Bottleneck) and isinstance(d_blk[0], DWBottleneck):
                     transferred += d_blk[0].load_from_bottleneck(s_blk[0])
         return transferred
 

@@ -32,7 +32,7 @@ from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms
 
 from ultralytics import YOLO
-from ultralytics.nn.modules.block import C2PSA, SPPF, C3k2_ADLite
+from ultralytics.nn.modules.block import C2PSA, SPPF, C3k2_ADLite, C3k2_light
 from ultralytics.nn.tasks import DetectionModel, load_checkpoint
 from ultralytics.utils import DEFAULT_CFG_DICT, LOGGER
 from ultralytics.utils.downloads import safe_download
@@ -118,7 +118,7 @@ def calibrate_adlite_bn_stats(
     """Calibrate running_mean and running_var of newly decomposed `C3k2_ADLite` BN layers before optimization."""
     student.eval()
     for m in student.model:
-        if isinstance(m, C3k2_ADLite):
+        if isinstance(m, (C3k2_ADLite, C3k2_light)):
             m.train(True)
     for step, imgs in enumerate(loader):
         if step >= max_batches:
@@ -176,10 +176,12 @@ def build_pretrain(
         calibrate_adlite_bn_stats(student, loader, dev, max_batches=min(16, len(loader)))
         ema = ModelEMA(student)
 
-        # Hook every C3k2_ADLite, SPPF, and C2PSA stage for comprehensive mid/deep/neck alignment
-        first_adlite = next(i for i, m in enumerate(student.model) if isinstance(m, C3k2_ADLite))
+        # Hook every C3k2_ADLite/C3k2_light, SPPF, and C2PSA stage for comprehensive mid/deep/neck alignment
+        first_adlite = next(i for i, m in enumerate(student.model) if isinstance(m, (C3k2_ADLite, C3k2_light)))
         align_indices = [
-            i for i, m in enumerate(student.model) if i >= first_adlite and isinstance(m, (C3k2_ADLite, SPPF, C2PSA))
+            i
+            for i, m in enumerate(student.model)
+            if i >= first_adlite and isinstance(m, (C3k2_ADLite, C3k2_light, SPPF, C2PSA))
         ]
         head_inputs = set(student.model[-1].f) if isinstance(student.model[-1].f, list) else set()
         stage_weights = {k: (2.0 if k in head_inputs else 1.0) for k in align_indices}
@@ -201,7 +203,7 @@ def build_pretrain(
         phase1_epochs = max(int(epochs * 0.75), 1)
         student.eval()
         for m in student.model:
-            req = isinstance(m, C3k2_ADLite)
+            req = isinstance(m, (C3k2_ADLite, C3k2_light))
             m.train(req)
             for p in m.parameters():
                 p.requires_grad_(req)
