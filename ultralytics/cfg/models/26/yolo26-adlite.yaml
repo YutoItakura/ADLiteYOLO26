@@ -1,8 +1,8 @@
 # Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
 
-# ADLite-YOLO26 (Stage-Selective Hybrid) optimized for high-resolution (imgsz=1600) plant leaf disease detection
-# - Shallow stages (P2/P3): retain standard C3k2 to preserve 100% COCO cross-camera/HDR invariance and low Background FP
-# - Mid/Deep & Neck stages (P4/P5 & Neck): C3k2_ADLite with Inverted Rank-2 Bottleneck + 7x7 Multi-Scale & Center-Difference Rep-DW (split/concat-free)
+# ADLite-YOLO26 (Stage-Selective v1 Hybrid) optimized for high-resolution (imgsz=1600) plant leaf disease detection
+# - Backbone P2/P3: retain standard C3k2 to preserve 100% COCO cross-camera/HDR invariance and low Background FP
+# - P4/P5 & Neck: C3k2_ADLite with split/concat-free v1 ADLiteBottleneck (9x9 CDStripRepDW -> 1x1 PW -> ECAGate)
 
 # Parameters
 nc: 3 # number of classes (White-spot, Brown-spot, Yellow-leaf)

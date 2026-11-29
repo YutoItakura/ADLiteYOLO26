@@ -3,15 +3,15 @@
 
 Pipeline:
 1. 100% Tensor Initialization via `DetectionModel.load()`:
-   - Bit-for-bit copy of Stem, P2/P3 C3k2, Downsample Convs, SPPF, C2PSA, Detect head, and all C3k2/Bottleneck BNs.
-   - Exact Rank-2 (DC + Zero-Mean Residual Edge SVD) projection of every dense 3x3 `Bottleneck` into expanded `cv1`,
-     `cv2`, and all spatial depthwise branches (`dw_lk`, `dw_3x3`, `cd_weight`, `dw_h`, `dw_v`) of `ADLiteBottleneck`.
+   - Bit-for-bit copy of Stem, P2/P3 C3k2, Downsample Convs, SPPF, C2PSA, Detect head, and all C3k2 projections.
+   - Analytical 2-layer 3x3 -> 5x5 impulse decomposition of every dense `Bottleneck` into `rep_dw` (`dw_lk`,
+     `cd_weight`, `dw_h`, `dw_v`), `pw`, and `eca` of split/concat-free v1 `ADLiteBottleneck`.
 2. Forward BatchNorm Calibration Pass on real images prior to gradient updates.
 3. Multi-Level Dense Distillation across all mid/deep stages (`C3k2_ADLite`, `SPPF`, `C2PSA`) combining:
    - Channel-Wise Softmax KL Distillation (CWD, ICCV 2021) for spatial activation map alignment,
    - Spatial Attention Map L2 alignment,
    - Scale-normalized SmoothL1 + Cosine feature alignment.
-4. Two-Stage Resolution Schedule (`imgsz=640` -> `high_imgsz=1024`) to calibrate 7x7, strip, and CD kernels.
+4. Two-Stage Resolution Schedule (`imgsz=640` -> `high_imgsz=1024`) to calibrate 9x9, strip, and CD kernels.
 
 Usage (Google Colab / CLI):
     python tools/build_pretrain.py --teacher yolo26s.pt --student-cfg yolo26s-adlite.yaml \\
