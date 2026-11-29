@@ -52,18 +52,16 @@ def decompose_bottleneck_to_adlite(t_bn: Bottleneck, s_bn: ADLiteBottleneck) -> 
         s_bn.pw2.conv.weight.copy_(w2_1x1.to(s_bn.pw2.conv.weight.dtype))
         s_bn.pw2.bn.load_state_dict(t_bn.cv2.bn.state_dict())
 
-        # 2. Extract diagonal spatial filters from teacher 5x5 impulse into `dw_lk` & `cd_weight`
-        # Keep Kaiming weights on `dw_h` and `dw_v` (scaled via BN gamma=0.15) so `running_var` NEVER collapses to 1e-6!
-        c_ = w1.shape[0]
-        c_sp = s_bn.c_sp
-        sp_idx = torch.arange(c_sp)
-        # Per-channel spatial template from cv1 & cv2 diagonal 3x3 filters convolved -> (c_sp, 1, 5, 5)
-        d1 = w1[sp_idx, sp_idx % w1.shape[1]].unsqueeze(1)  # (c_sp, 1, 3, 3)
-        d2 = w2[sp_idx % w2.shape[0], sp_idx].unsqueeze(1)  # (c_sp, 1, 3, 3)
-        imp = torch.zeros(c_sp, c_sp, 9, 9)
+        # 2. Extract diagonal spatial filters from teacher 5x5 impulse into full-channel `dw_lk` & `dw_3x3`
+        c_ = s_bn.rep_dw.c
+        sp_idx = torch.arange(c_)
+        # Per-channel spatial template from cv1 & cv2 diagonal 3x3 filters convolved -> (c_, 1, 5, 5)
+        d1 = w1[sp_idx, sp_idx % w1.shape[1]].unsqueeze(1)  # (c_, 1, 3, 3)
+        d2 = w2[sp_idx % w2.shape[0], sp_idx].unsqueeze(1)  # (c_, 1, 3, 3)
+        imp = torch.zeros(c_, c_, 9, 9)
         imp[sp_idx, sp_idx, 4, 4] = 1.0
-        z1 = F.conv2d(imp, d1, padding=1, groups=c_sp)
-        k_diag = F.conv2d(z1, d2, padding=1, groups=c_sp)[sp_idx, sp_idx].unsqueeze(1)[:, :, 2:7, 2:7]  # (c_sp, 1, 5, 5)
+        z1 = F.conv2d(imp, d1, padding=1, groups=c_)
+        k_diag = F.conv2d(z1, d2, padding=1, groups=c_)[sp_idx, sp_idx].unsqueeze(1)[:, :, 2:7, 2:7]  # (c_, 1, 5, 5)
 
         target_std = s_bn.rep_dw.dw_lk.conv.weight.std()
         k_norm = k_diag * (target_std / (k_diag.std() + 1e-6))

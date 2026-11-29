@@ -2237,7 +2237,7 @@ class CDStripRepDW(nn.Module):
 
 
 class ADLiteBottleneck(nn.Module):
-    """Sandwiched Partial Rep-DW Bottleneck (`PW1 -> Partial-CDStripRepDW -> PW2 -> ECAGate`) matching YOLO26."""
+    """Split/Concat-free Rep-DW Bottleneck (`PW1 -> CDStripRepDW -> PW2 -> ECAGate`) for minimal MAC."""
 
     def __init__(
         self,
@@ -2245,43 +2245,33 @@ class ADLiteBottleneck(nn.Module):
         c2: int,
         shortcut: bool = True,
         k: int = 5,
-        r: float = 0.5,
         e: float = 0.5,
     ):
-        """Initialize ADLiteBottleneck with exact `Bottleneck(c1, c2, e)` channel alignment.
+        """Initialize ADLiteBottleneck with full-channel contiguous `CDStripRepDW` (zero split/concat overhead).
 
         Args:
             c1 (int): Input channels.
             c2 (int): Output channels.
             shortcut (bool): Whether to use residual shortcut connection when `c1 == c2`.
             k (int): Odd kernel size for `CDStripRepDW`.
-            r (float): Partial channel ratio routed through spatial `CDStripRepDW` (0 < r <= 1).
             e (float): Hidden channel ratio matching YOLO26 `Bottleneck` (`0.5` in shallow, `1.0` inside `ADLiteC3k`).
         """
         super().__init__()
         c_ = max(int(c2 * e), 8)
-        self.c_sp = max(int(c_ * r), 1)
-        self.c_id = c_ - self.c_sp
         self.pw1 = Conv(c1, c_, 1, 1)
-        self.rep_dw = CDStripRepDW(self.c_sp, k=k)
+        self.rep_dw = CDStripRepDW(c_, k=k)
         self.pw2 = Conv(c_, c2, 1, 1)
         self.eca = ECAGate(k_size=3)
         self.add = shortcut and c1 == c2
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Mix chromatic channels (`pw1`), extract multi-scale spatial contrast (`rep_dw`), and project (`pw2`)."""
-        h = self.pw1(x)
-        if self.c_id > 0:
-            h_sp, h_id = h.split((self.c_sp, self.c_id), dim=1)
-            y = torch.cat((self.rep_dw(h_sp), h_id), dim=1)
-        else:
-            y = self.rep_dw(h)
-        y = self.eca(self.pw2(y))
+        """Run contiguous channel mixing and multi-scale re-parameterizable depthwise filtering without split/concat."""
+        y = self.eca(self.pw2(self.rep_dw(self.pw1(x))))
         return x + y if self.add else y
 
 
 class ADLiteC3k(C3):
-    """CSP sub-block stacking `ADLiteBottleneck` modules with large re-parameterizable kernels (`k=9`)."""
+    """CSP sub-block stacking split/concat-free `ADLiteBottleneck` modules with large re-parameterizable kernels."""
 
     def __init__(
         self,
@@ -2292,7 +2282,6 @@ class ADLiteC3k(C3):
         g: int = 1,
         e: float = 0.5,
         k: int = 9,
-        r: float = 0.5,
     ):
         """Initialize ADLiteC3k module.
 
@@ -2304,15 +2293,14 @@ class ADLiteC3k(C3):
             g (int): Kept for `C3` signature compatibility.
             e (float): Hidden channel expansion ratio.
             k (int): Odd kernel size for `CDStripRepDW`.
-            r (float): Partial channel ratio for spatial processing.
         """
         super().__init__(c1, c2, n, shortcut, g, e)
         c_ = int(c2 * e)
-        self.m = nn.Sequential(*(ADLiteBottleneck(c_, c_, shortcut=shortcut, k=k, r=r, e=1.0) for _ in range(n)))
+        self.m = nn.Sequential(*(ADLiteBottleneck(c_, c_, shortcut=shortcut, k=k, e=1.0) for _ in range(n)))
 
 
 class C3k2_ADLite(C2f):
-    """Scale-decoupled `C3k2` replacement using `ADLiteBottleneck` (shallow) and `ADLiteC3k` (deep)."""
+    """Scale-decoupled `C3k2` replacement using split/concat-free `ADLiteBottleneck` and `ADLiteC3k`."""
 
     def __init__(
         self,
@@ -2326,8 +2314,6 @@ class C3k2_ADLite(C2f):
         shortcut: bool = True,
         k_s: int = 5,
         k_d: int = 9,
-        r_s: float = 0.5,
-        r_d: float = 0.5,
     ):
         """Initialize C3k2_ADLite module.
 
@@ -2335,26 +2321,24 @@ class C3k2_ADLite(C2f):
             c1 (int): Input channels.
             c2 (int): Output channels.
             n (int): Number of inner blocks.
-            c3k (bool): If True, uses deep large-kernel `ADLiteC3k`; otherwise shallow low-MAC `ADLiteBottleneck`.
+            c3k (bool): If True, uses deep large-kernel `ADLiteC3k`; otherwise `ADLiteBottleneck`.
             e (float): Hidden channel expansion ratio.
             attn (bool): Whether to pair `ADLiteBottleneck` with `PSABlock` attention.
             g (int): Groups argument kept for `C3k2` drop-in compatibility.
             shortcut (bool): Whether to use shortcut connections.
             k_s (int): Kernel size for shallow (`c3k=False`) blocks.
             k_d (int): Kernel size for deep (`c3k=True` or `attn=True`) blocks.
-            r_s (float): Partial channel ratio for shallow (`c3k=False`) blocks.
-            r_d (float): Partial channel ratio for deep (`c3k=True` or `attn=True`) blocks.
         """
         super().__init__(c1, c2, n, shortcut, g, e)
         self.m = nn.ModuleList(
             nn.Sequential(
-                ADLiteBottleneck(self.c, self.c, shortcut=shortcut, k=k_d, r=r_d, e=0.5),
+                ADLiteBottleneck(self.c, self.c, shortcut=shortcut, k=k_d, e=0.5),
                 PSABlock(self.c, attn_ratio=0.5, num_heads=max(self.c // 64, 1)),
             )
             if attn
-            else ADLiteC3k(self.c, self.c, 2, shortcut=shortcut, g=g, k=k_d, r=r_d)
+            else ADLiteC3k(self.c, self.c, 2, shortcut=shortcut, g=g, k=k_d)
             if c3k
-            else ADLiteBottleneck(self.c, self.c, shortcut=shortcut, k=k_s, r=r_s, e=0.5)
+            else ADLiteBottleneck(self.c, self.c, shortcut=shortcut, k=k_s, e=0.5)
             for _ in range(n)
         )
 
