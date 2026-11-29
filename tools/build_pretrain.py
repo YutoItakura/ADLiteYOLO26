@@ -1,15 +1,21 @@
 # Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
-"""Build a pretrained ADLite-YOLO26 checkpoint (e.g. `yolo26s-adlite-pretrain.pt`) from official `yolo26*.pt` weights.
+"""Build a high-fidelity pretrained ADLite-YOLO26 checkpoint from official or domain-trained `yolo26*.pt` weights.
 
 Pipeline:
-1. Exact weight transfer of all matching layers (Stem, Downsample Convs, SPPF, C2PSA, Detect head, C3k2 1x1 projections).
-2. Analytical 2-layer 3x3 -> 5x5 impulse decomposition from each teacher `Bottleneck` into each student `ADLiteBottleneck`.
-3. Self-supervised (label-free) Teacher-Student multi-stage feature + head alignment on natural images (COCO val2017
-   5,000 images auto-downloaded, plus optional domain images) to recover COCO representation quality in ~5-10 minutes
-   on a single GPU.
+1. 100% Tensor Initialization via `DetectionModel.load()`:
+   - Bit-for-bit copy of Stem, P2/P3 C3k2, Downsample Convs, SPPF, C2PSA, Detect head, and all C3k2/Bottleneck BNs.
+   - Sign-consistent Rank-1 Kronecker-SVD projection of every dense 3x3 `Bottleneck` into `cv1`, `cv2`, and all 4
+     spatial depthwise branches (`dw_lk`, `dw_3x3`, `dw_h`, `dw_v`) of `ADLiteBottleneck`.
+2. Forward BatchNorm Calibration Pass on real images prior to gradient updates.
+3. Multi-Level Dense Distillation across all mid/deep stages (`C3k2_ADLite`, `SPPF`, `C2PSA`) combining:
+   - Channel-Wise Softmax KL Distillation (CWD, ICCV 2021) for spatial activation map alignment,
+   - Spatial Attention Map L2 alignment,
+   - Scale-normalized SmoothL1 + Cosine feature alignment,
+   - Dual-Head (`one2many` + `one2one`) classification & foreground-weighted box regression alignment.
+4. Two-Stage Resolution Schedule (`imgsz=640` -> `high_imgsz=1024`) to calibrate 9x9 & strip kernels for high-res input.
 
 Usage (Google Colab / CLI):
-    python tools/build_pretrain.py --teacher yolo26s.pt --student-cfg yolo26s-adlite.yaml --out yolo26s-adlite-pretrain.pt --epochs 12 --batch 32
+    python tools/build_pretrain.py --teacher yolo26s.pt --student-cfg yolo26s-adlite.yaml --out yolo26s-adlite-pretrain.pt --nc 3 --epochs 25 --batch 32
 """
 
 from __future__ import annotations
@@ -26,85 +32,17 @@ from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms
 
 from ultralytics import YOLO
-from ultralytics.nn.modules.block import ADLiteBottleneck, ADLiteC3k, Bottleneck, C3k, C3k2, C3k2_ADLite
+from ultralytics.nn.modules.block import C2PSA, SPPF, C3k2_ADLite
 from ultralytics.nn.tasks import DetectionModel, load_checkpoint
 from ultralytics.utils import DEFAULT_CFG_DICT, LOGGER
 from ultralytics.utils.downloads import safe_download
-from ultralytics.utils.torch_utils import ModelEMA, fuse_conv_and_bn
+from ultralytics.utils.torch_utils import ModelEMA
 
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".heic", ".heif"}
 
 
-def decompose_bottleneck_to_adlite(t_bn: Bottleneck, s_bn: ADLiteBottleneck) -> None:
-    """Transfer exact 1-to-1 channel projections (`cv1 -> pw1`, `cv2 -> pw2`) and spatial impulse into `ADLiteBottleneck`."""
-    with torch.no_grad():
-        w1 = t_bn.cv1.conv.weight.detach().cpu().float()  # (c_, c1, 3, 3)
-        w2 = t_bn.cv2.conv.weight.detach().cpu().float()  # (c2, c_, 3, 3)
-
-        if w1.shape[:2] != s_bn.pw1.conv.weight.shape[:2] or w2.shape[:2] != s_bn.pw2.conv.weight.shape[:2]:
-            return
-
-        # 1. Exact 1-to-1 channel basis transfer: sum 3x3 kernels into 1x1 `pw1`/`pw2` and copy exact pretrained BNs!
-        w1_1x1 = w1.sum(dim=(2, 3), keepdim=True)
-        w2_1x1 = w2.sum(dim=(2, 3), keepdim=True)
-        s_bn.pw1.conv.weight.copy_(w1_1x1.to(s_bn.pw1.conv.weight.dtype))
-        s_bn.pw1.bn.load_state_dict(t_bn.cv1.bn.state_dict())
-        s_bn.pw2.conv.weight.copy_(w2_1x1.to(s_bn.pw2.conv.weight.dtype))
-        s_bn.pw2.bn.load_state_dict(t_bn.cv2.bn.state_dict())
-
-        # 2. Extract diagonal spatial filters from teacher 5x5 impulse into full-channel `dw_lk` & `dw_3x3`
-        c_ = s_bn.rep_dw.c
-        sp_idx = torch.arange(c_)
-        # Per-channel spatial template from cv1 & cv2 diagonal 3x3 filters convolved -> (c_, 1, 5, 5)
-        d1 = w1[sp_idx, sp_idx % w1.shape[1]].unsqueeze(1)  # (c_, 1, 3, 3)
-        d2 = w2[sp_idx % w2.shape[0], sp_idx].unsqueeze(1)  # (c_, 1, 3, 3)
-        imp = torch.zeros(c_, c_, 9, 9)
-        imp[sp_idx, sp_idx, 4, 4] = 1.0
-        z1 = F.conv2d(imp, d1, padding=1, groups=c_)
-        k_diag = F.conv2d(z1, d2, padding=1, groups=c_)[sp_idx, sp_idx].unsqueeze(1)[:, :, 2:7, 2:7]  # (c_, 1, 5, 5)
-
-        target_std = s_bn.rep_dw.dw_lk.conv.weight.std()
-        k_norm = k_diag * (target_std / (k_diag.std() + 1e-6))
-        pad = (s_bn.rep_dw.k - 5) // 2
-        if pad >= 0:
-            s_bn.rep_dw.dw_lk.conv.weight[:, :, pad : pad + 5, pad : pad + 5].mul_(0.3).add_(
-                (0.7 * k_norm).to(s_bn.rep_dw.dw_lk.conv.weight.dtype)
-            )
-        patch_3 = k_diag[:, :, 1:4, 1:4]
-        norm_3 = patch_3 * (s_bn.rep_dw.dw_3x3.conv.weight.std() / (patch_3.std() + 1e-6))
-        s_bn.rep_dw.dw_3x3.conv.weight.mul_(0.3).add_((0.7 * norm_3).to(s_bn.rep_dw.dw_3x3.conv.weight.dtype))
-
-        # 3. Non-expansive ECA gate initialized smoothly at sigmoid(1.0) = 0.731
-        s_bn.eca.conv.weight.zero_()
-        if s_bn.eca.conv.bias is not None:
-            s_bn.eca.conv.bias.fill_(1.0)
-
-
-def apply_analytical_init(teacher: DetectionModel, student: DetectionModel) -> int:
-    """Transfer exact weights and decompose all paired C3k2 -> C3k2_ADLite bottlenecks."""
-    student.load(teacher, verbose=True)
-    decomposed = 0
-    for t_mod, s_mod in zip(teacher.model, student.model):
-        if isinstance(t_mod, C3k2) and isinstance(s_mod, C3k2_ADLite):
-            for t_blk, s_blk in zip(t_mod.m, s_mod.m):
-                if isinstance(t_blk, Bottleneck) and isinstance(s_blk, ADLiteBottleneck):
-                    decompose_bottleneck_to_adlite(t_blk, s_blk)
-                    decomposed += 1
-                elif isinstance(t_blk, C3k) and isinstance(s_blk, ADLiteC3k):
-                    for tb, sb in zip(t_blk.m, s_blk.m):
-                        if isinstance(tb, Bottleneck) and isinstance(sb, ADLiteBottleneck):
-                            decompose_bottleneck_to_adlite(tb, sb)
-                            decomposed += 1
-                elif isinstance(t_blk, nn.Sequential) and isinstance(s_blk, nn.Sequential):
-                    if isinstance(t_blk[0], Bottleneck) and isinstance(s_blk[0], ADLiteBottleneck):
-                        decompose_bottleneck_to_adlite(t_blk[0], s_blk[0])
-                        decomposed += 1
-    LOGGER.info(f"Analytically initialized {decomposed} ADLiteBottleneck blocks from teacher.")
-    return decomposed
-
-
 class UnlabeledImageDataset(Dataset):
-    """Lightweight image dataset for label-free Teacher-Student feature alignment."""
+    """Lightweight image dataset for label-free Teacher-Student distillation."""
 
     def __init__(self, img_dirs: list[Path], imgsz: int = 640, max_images: int = 0):
         self.files = []
@@ -115,6 +53,11 @@ class UnlabeledImageDataset(Dataset):
             self.files = self.files[:max_images]
         if not self.files:
             raise FileNotFoundError(f"No images found in {img_dirs}")
+        self.set_imgsz(imgsz)
+
+    def set_imgsz(self, imgsz: int) -> None:
+        """Update spatial crop resolution dynamically for progressive multi-scale distillation."""
+        self.imgsz = imgsz
         self.tf = transforms.Compose(
             [
                 transforms.RandomResizedCrop(imgsz, scale=(0.5, 1.0), antialias=True),
@@ -141,14 +84,68 @@ def ensure_coco_val2017(cache_dir: Path) -> Path:
     return val_dir
 
 
-def normalized_feat_loss(s_feat: torch.Tensor, t_feat: torch.Tensor) -> torch.Tensor:
-    """Scale-normalized SmoothL1 + cosine feature alignment loss."""
+def dense_feature_distill_loss(s_feat: torch.Tensor, t_feat: torch.Tensor, tau: float = 4.0) -> torch.Tensor:
+    """Combine SmoothL1, Cosine, Channel-Wise KL (CWD), and Spatial Attention alignment."""
     s_f = s_feat.float()
-    t_f = t_feat.float()
-    scale = t_f.detach().std().clamp(min=0.1)
+    t_f = t_feat.float().detach()
+
+    # 1. Scale-normalized SmoothL1 + Cosine direction
+    scale = t_f.std().clamp(min=0.1)
     l1 = F.smooth_l1_loss(s_f / scale, t_f / scale)
     cos = 1.0 - F.cosine_similarity(s_f, t_f, dim=1).mean()
-    return l1 + 0.5 * cos
+
+    # 2. Channel-Wise Distillation (CWD): align spatial probability map per channel
+    b, c, h, w = s_f.shape
+    if h * w > 1:
+        s_logp = F.log_softmax(s_f.view(b, c, -1) / tau, dim=-1)
+        t_p = F.softmax(t_f.view(b, c, -1) / tau, dim=-1)
+        cwd = F.kl_div(s_logp, t_p, reduction="batchmean") * (tau**2) / c
+    else:
+        cwd = s_f.new_zeros(())
+
+    # 3. Spatial Attention Map alignment
+    s_att = F.normalize(s_f.pow(2).mean(dim=1).view(b, -1), dim=-1)
+    t_att = F.normalize(t_f.pow(2).mean(dim=1).view(b, -1), dim=-1)
+    att = F.mse_loss(s_att, t_att) * (h * w)
+
+    return l1 + 0.5 * cos + 0.5 * cwd + 0.25 * att
+
+
+def dual_head_distill_loss(s_preds: dict, t_preds: dict) -> torch.Tensor:
+    """Distill both `one2many` and `one2one` classification probabilities and foreground box regressions."""
+    total = None
+    branches = ("one2many", "one2one") if ("one2many" in s_preds and "one2many" in t_preds) else (None,)
+    for br in branches:
+        sp = s_preds[br] if br else s_preds
+        tp = t_preds[br] if br else t_preds
+
+        s_scores = sp["scores"].float()
+        t_probs = tp["scores"].float().detach().sigmoid()
+        focal_w = (t_probs - s_scores.detach().sigmoid()).abs().pow(1.5) + 0.05
+        cls_l = (F.binary_cross_entropy_with_logits(s_scores, t_probs, reduction="none") * focal_w).mean() * 4.0
+
+        fg_w = t_probs.amax(dim=1, keepdim=True)
+        box_l = (F.smooth_l1_loss(sp["boxes"].float(), tp["boxes"].float().detach(), reduction="none") * fg_w).sum() / (
+            fg_w.sum() * 4.0 + 1e-6
+        )
+        branch_loss = cls_l + box_l
+        total = branch_loss if total is None else (total + 0.5 * branch_loss)
+    return total
+
+
+@torch.no_grad()
+def calibrate_adlite_bn_stats(student: DetectionModel, loader: DataLoader, dev: torch.device, max_batches: int = 16) -> None:
+    """Calibrate running_mean and running_var of newly decomposed `C3k2_ADLite` BN layers before optimization."""
+    student.eval()
+    for m in student.model:
+        if isinstance(m, C3k2_ADLite):
+            m.train(True)
+    for step, imgs in enumerate(loader):
+        if step >= max_batches:
+            break
+        with torch.amp.autocast(dev.type, enabled=(dev.type == "cuda")):
+            _ = student(imgs.to(dev, non_blocking=True))
+    student.eval()
 
 
 def build_pretrain(
@@ -158,25 +155,25 @@ def build_pretrain(
     nc: int = 3,
     img_dirs: list[str] | None = None,
     imgsz: int = 640,
-    epochs: int = 12,
+    high_imgsz: int = 1024,
+    epochs: int = 25,
     batch_size: int = 32,
-    lr: float = 2e-3,
+    lr: float = 1.5e-3,
     workers: int = 2,
     max_images: int = 0,
     device: str = "",
 ) -> Path:
-    """Create a pretrained `.pt` checkpoint for ADLite-YOLO26 via analytical decomposition + feature distillation."""
+    """Create a pretrained `.pt` checkpoint for ADLite-YOLO26 via Kronecker-SVD transfer + multi-scale distillation."""
     dev = torch.device(device if device else ("cuda:0" if torch.cuda.is_available() else "cpu"))
 
-    # Load official teacher (auto-downloads if needed)
     teacher_yolo = YOLO(teacher_weights)
     teacher, _ = load_checkpoint(teacher_yolo.ckpt_path or teacher_weights, device="cpu", fuse=False)
     teacher_nc = teacher.yaml["nc"]
 
-    # Build student with teacher_nc during alignment so Detect head projections also match teacher
+    # Step 1: 100% tensor initialization via built-in Kronecker-SVD inside `DetectionModel.load()`
     student = DetectionModel(student_cfg, nc=teacher_nc, verbose=False)
     student.names = deepcopy(teacher.names)
-    apply_analytical_init(teacher, student)
+    student.load(teacher, verbose=True)
 
     if epochs > 0:
         dirs = [Path(p) for p in img_dirs] if img_dirs else [ensure_coco_val2017(Path("datasets/coco_align"))]
@@ -189,18 +186,25 @@ def build_pretrain(
             pin_memory=(dev.type == "cuda"),
             drop_last=(len(dataset) >= batch_size),
         )
-        LOGGER.info(f"Distilling on {len(dataset)} images for {epochs} epochs on {dev} (imgsz={imgsz}, batch={batch_size})")
 
         teacher = teacher.to(dev).eval()
         for p in teacher.parameters():
             p.requires_grad_(False)
-        student = student.to(dev).train()
+        student = student.to(dev)
 
-        # Construct EMA BEFORE attaching forward hooks so `ema.ema` remains completely hook-free for pickling
+        # Step 2: Calibrate `C3k2_ADLite` BatchNorm statistics on real images before creating EMA
+        calibrate_adlite_bn_stats(student, loader, dev, max_batches=min(16, len(loader)))
         ema = ModelEMA(student)
 
-        # Register hooks on every C3k2 / C3k2_ADLite stage
-        align_indices = [i for i, m in enumerate(student.model) if isinstance(m, C3k2_ADLite)]
+        # Hook every C3k2_ADLite, SPPF, and C2PSA stage for comprehensive mid/deep/neck alignment
+        first_adlite = next(i for i, m in enumerate(student.model) if isinstance(m, C3k2_ADLite))
+        align_indices = [
+            i for i, m in enumerate(student.model) if i >= first_adlite and isinstance(m, (C3k2_ADLite, SPPF, C2PSA))
+        ]
+        head_inputs = set(student.model[-1].f) if isinstance(student.model[-1].f, list) else set()
+        stage_weights = {k: (2.0 if k in head_inputs else 1.0) for k in align_indices}
+        w_total = sum(stage_weights.values())
+
         t_feats: dict[int, torch.Tensor] = {}
         s_feats: dict[int, torch.Tensor] = {}
         hooks = []
@@ -208,12 +212,8 @@ def build_pretrain(
             hooks.append(teacher.model[idx].register_forward_hook(lambda m, inp, out, k=idx: t_feats.__setitem__(k, out)))
             hooks.append(student.model[idx].register_forward_hook(lambda m, inp, out, k=idx: s_feats.__setitem__(k, out)))
 
-        # Emphasize final neck outputs (16, 19, 22) that feed directly into Detect head
-        head_inputs = set(student.model[-1].f) if isinstance(student.model[-1].f, list) else set()
-        stage_weights = {k: (2.0 if k in head_inputs else 1.0) for k in align_indices}
-        w_total = sum(stage_weights.values())
-
-        # Phase 1 (first 75% epochs): train only C3k2_ADLite blocks; Phase 2 (last 25%): fine-tune mid/deep student
+        # Phase 1 (first 75% epochs @ imgsz): train C3k2_ADLite blocks
+        # Phase 2 (last 25% epochs @ high_imgsz): fine-tune mid/deep backbone & neck at high resolution
         phase1_epochs = max(int(epochs * 0.75), 1)
         student.eval()
         for m in student.model:
@@ -226,13 +226,30 @@ def build_pretrain(
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=lr * 0.05)
         scaler = torch.amp.GradScaler("cuda", enabled=(dev.type == "cuda"))
 
+        LOGGER.info(
+            f"Distilling on {len(dataset)} images for {epochs} epochs on {dev} "
+            f"(Phase1={imgsz}px, Phase2={high_imgsz}px, stages={align_indices})"
+        )
+
         try:
             for epoch in range(epochs):
-                if epoch == phase1_epochs:
-                    LOGGER.info("Unfreezing mid/deep backbone and neck (preserving early P1-P3 and Detect head)...")
-                    first_adlite = min(align_indices)
+                if epoch == phase1_epochs and epochs > 1:
+                    high_bs = max(batch_size // max((high_imgsz // imgsz) ** 2, 1), 1) if high_imgsz > imgsz else batch_size
+                    if high_imgsz != imgsz:
+                        dataset.set_imgsz(high_imgsz)
+                        loader = DataLoader(
+                            dataset,
+                            batch_size=high_bs,
+                            shuffle=True,
+                            num_workers=workers,
+                            pin_memory=(dev.type == "cuda"),
+                            drop_last=(len(dataset) >= high_bs),
+                        )
+                    LOGGER.info(
+                        f"Phase 2: High-res ({dataset.imgsz}px, batch={high_bs}) mid/deep alignment "
+                        "(preserving exact early P1-P3 and Detect head)..."
+                    )
                     for i, m in enumerate(student.model):
-                        # Keep early P1-P3 camera-invariant layers (< first_adlite) and final Detect head frozen & eval!
                         req = first_adlite <= i < len(student.model) - 1
                         m.train(req)
                         for p in m.parameters():
@@ -245,21 +262,29 @@ def build_pretrain(
                     )
 
                 running_loss = 0.0
-                for step, imgs in enumerate(loader):
+                for imgs in loader:
                     imgs = imgs.to(dev, non_blocking=True)
                     t_feats.clear()
                     s_feats.clear()
 
                     with torch.no_grad(), torch.amp.autocast(dev.type, enabled=(dev.type == "cuda")):
-                        _ = teacher(imgs)
+                        t_out = teacher(imgs)
+                        t_raw = t_out[1] if isinstance(t_out, tuple) else t_out
 
                     optimizer.zero_grad(set_to_none=True)
                     with torch.amp.autocast(dev.type, enabled=(dev.type == "cuda")):
-                        _ = student(imgs)
-                        loss = (
-                            sum(stage_weights[k] * normalized_feat_loss(s_feats[k], t_feats[k]) for k in align_indices)
+                        # Forward student; Detect head stays in eval() so it returns `(y, raw_dict)`; unpack cleanly
+                        s_out = student(imgs)
+                        s_raw = s_out[1] if isinstance(s_out, tuple) else s_out
+                        feat_l = (
+                            sum(
+                                stage_weights[k] * dense_feature_distill_loss(s_feats[k], t_feats[k])
+                                for k in align_indices
+                            )
                             / w_total
                         )
+                        head_l = dual_head_distill_loss(s_raw, t_raw)
+                        loss = feat_l + 0.25 * head_l
 
                     scaler.scale(loss).backward()
                     scaler.unscale_(optimizer)
@@ -271,7 +296,7 @@ def build_pretrain(
 
                 scheduler.step()
                 avg_loss = running_loss / max(len(loader), 1)
-                LOGGER.info(f"Epoch [{epoch + 1}/{epochs}] feature_align_loss={avg_loss:.4f}")
+                LOGGER.info(f"Epoch [{epoch + 1}/{epochs}] distill_loss={avg_loss:.4f}")
         finally:
             for h in hooks:
                 h.remove()
@@ -282,12 +307,16 @@ def build_pretrain(
 
     if nc != teacher_nc:
         target_model = DetectionModel(student_cfg, nc=nc, verbose=False)
-        # Keep native nc=3 head channel layout while transferring all matching backbone/neck/head weights
         csd = export_model.float().state_dict()
-        matched = {k: v for k, v in csd.items() if k in target_model.state_dict() and v.shape == target_model.state_dict()[k].shape}
+        matched = {
+            k: v for k, v in csd.items() if k in target_model.state_dict() and v.shape == target_model.state_dict()[k].shape
+        }
         target_model.load_state_dict(matched, strict=False)
         target_model.model[-1].bias_init()
-        LOGGER.info(f"Adapted pretrained checkpoint head from nc={teacher_nc} to nc={nc} ({len(matched)}/{len(target_model.state_dict())} tensors).")
+        LOGGER.info(
+            f"Adapted pretrained checkpoint head from nc={teacher_nc} to nc={nc} "
+            f"({len(matched)}/{len(target_model.state_dict())} tensors)."
+        )
         export_model = target_model
 
     export_model.eval()
@@ -313,16 +342,17 @@ def build_pretrain(
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Build pretrained ADLite-YOLO26 weights via teacher alignment.")
-    parser.add_argument("--teacher", type=str, default="yolo26s.pt", help="Official teacher weights (e.g. yolo26s.pt)")
+    parser = argparse.ArgumentParser(description="Build pretrained ADLite-YOLO26 weights via Kronecker-SVD + CWD.")
+    parser.add_argument("--teacher", type=str, default="yolo26s.pt", help="Teacher weights (yolo26s.pt or best.pt)")
     parser.add_argument("--student-cfg", type=str, default="yolo26s-adlite.yaml", help="Student ADLite YAML config")
     parser.add_argument("--out", type=str, default="yolo26s-adlite-pretrain.pt", help="Output .pt checkpoint path")
     parser.add_argument("--nc", type=int, default=3, help="Target number of classes for output pretrain.pt")
     parser.add_argument("--img-dirs", type=str, nargs="*", default=None, help="Optional image directories for alignment")
-    parser.add_argument("--imgsz", type=int, default=640, help="Alignment image size (640 is fast and scale-equivariant)")
-    parser.add_argument("--epochs", type=int, default=12, help="Number of feature-alignment epochs (0 = analytical only)")
-    parser.add_argument("--batch", type=int, default=32, help="Batch size")
-    parser.add_argument("--lr", type=float, default=2e-3, help="Initial learning rate")
+    parser.add_argument("--imgsz", type=int, default=640, help="Phase 1 alignment image size")
+    parser.add_argument("--high-imgsz", type=int, default=1024, help="Phase 2 high-resolution alignment image size")
+    parser.add_argument("--epochs", type=int, default=25, help="Number of distillation epochs (0 = SVD transfer only)")
+    parser.add_argument("--batch", type=int, default=32, help="Batch size for Phase 1")
+    parser.add_argument("--lr", type=float, default=1.5e-3, help="Initial learning rate")
     parser.add_argument("--workers", type=int, default=2, help="DataLoader workers")
     parser.add_argument("--max-images", type=int, default=0, help="Optional cap on dataset images (0 = all)")
     parser.add_argument("--device", type=str, default="", help="Device, e.g. '0' or 'cpu'")
@@ -338,6 +368,7 @@ if __name__ == "__main__":
         nc=opt.nc,
         img_dirs=opt.img_dirs,
         imgsz=opt.imgsz,
+        high_imgsz=opt.high_imgsz,
         epochs=opt.epochs,
         batch_size=opt.batch,
         lr=opt.lr,

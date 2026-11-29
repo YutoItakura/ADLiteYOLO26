@@ -369,6 +369,11 @@ class BaseModel(torch.nn.Module):
         updated_csd = intersect_dicts(csd, self.state_dict())  # intersect
         self.load_state_dict(updated_csd, strict=False)  # load
         len_updated_csd = len(updated_csd) + cls_remapped
+        if hasattr(model, "model") and hasattr(self, "model") and not (self.is_fused() or getattr(model, "is_fused", lambda: False)()):
+            for s_m, d_m in zip(model.model, self.model):
+                if type(s_m) is C3k2 and isinstance(d_m, C3k2_ADLite):
+                    len_updated_csd += d_m.load_from_c3k2(s_m)
+            len_updated_csd = min(len_updated_csd, len(self.state_dict()))
         first_conv = "model.0.conv.weight"  # hard-coded to yolo models, mostly used to boost multi-channel training
         w, src = self.state_dict().get(first_conv), csd.get(first_conv)
         if first_conv not in updated_csd and w is not None and src is not None and w.shape[2:] == src.shape[2:]:

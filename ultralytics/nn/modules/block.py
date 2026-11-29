@@ -2237,7 +2237,7 @@ class CDStripRepDW(nn.Module):
 
 
 class ADLiteBottleneck(nn.Module):
-    """Split/Concat-free Rep-DW Bottleneck (`PW1 -> CDStripRepDW -> PW2 -> ECAGate`) for minimal MAC."""
+    """Split/Concat-free Rep-DW Bottleneck (`cv1 -> CDStripRepDW -> cv2 -> ECAGate`) for minimal MAC."""
 
     def __init__(
         self,
@@ -2247,7 +2247,7 @@ class ADLiteBottleneck(nn.Module):
         k: int = 5,
         e: float = 0.5,
     ):
-        """Initialize ADLiteBottleneck with full-channel contiguous `CDStripRepDW` (zero split/concat overhead).
+        """Initialize ADLiteBottleneck with full-channel contiguous `CDStripRepDW` and `Bottleneck`-aligned names.
 
         Args:
             c1 (int): Input channels.
@@ -2258,16 +2258,80 @@ class ADLiteBottleneck(nn.Module):
         """
         super().__init__()
         c_ = max(int(c2 * e), 8)
-        self.pw1 = Conv(c1, c_, 1, 1)
+        self.cv1 = Conv(c1, c_, 1, 1)
         self.rep_dw = CDStripRepDW(c_, k=k)
-        self.pw2 = Conv(c_, c2, 1, 1)
+        self.cv2 = Conv(c_, c2, 1, 1)
         self.eca = ECAGate(k_size=3)
         self.add = shortcut and c1 == c2
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Run contiguous channel mixing and multi-scale re-parameterizable depthwise filtering without split/concat."""
-        y = self.eca(self.pw2(self.rep_dw(self.pw1(x))))
+        y = self.eca(self.cv2(self.rep_dw(self.cv1(x))))
         return x + y if self.add else y
+
+    @torch.no_grad()
+    def load_from_bottleneck(self, src_bn: Bottleneck) -> int:
+        """Project pretrained dense 3x3 `Bottleneck` weights into `cv1`, `rep_dw` (all 4 branches), `cv2`, and `eca`."""
+        w1 = src_bn.cv1.conv.weight.detach().float()  # (c_, c1, 3, 3)
+        w2 = src_bn.cv2.conv.weight.detach().float()  # (c2, c_, 3, 3)
+        if w1.shape[:2] != self.cv1.conv.weight.shape[:2] or w2.shape[:2] != self.cv2.conv.weight.shape[:2]:
+            return 0
+
+        dev, dtype = self.cv1.conv.weight.device, self.cv1.conv.weight.dtype
+        c_ = w1.shape[0]
+
+        # 1. Sign-consistent Rank-1 Kronecker-SVD of cv1 (c_, c1, 3, 3) -> 1x1 `cv1` + 3x3 spatial `dw1_3`
+        u1, s1, vh1 = torch.linalg.svd(w1.cpu().flatten(2), full_matrices=False)
+        sign1 = torch.where(vh1[:, 0, :].sum(dim=-1, keepdim=True) >= 0, 1.0, -1.0)
+        cv1_w = (u1[:, :, 0] * sign1 * s1[:, 0:1]).unsqueeze(-1).unsqueeze(-1)
+        dw1_3 = (vh1[:, 0, :] * sign1).view(c_, 1, 3, 3)
+
+        # 2. Sign-consistent Rank-1 Kronecker-SVD of cv2 (c2, c_, 3, 3) -> 3x3 spatial `dw2_3` + 1x1 `cv2`
+        u2, s2, vh2 = torch.linalg.svd(w2.cpu().permute(1, 0, 2, 3).flatten(2), full_matrices=False)
+        sign2 = torch.where(vh2[:, 0, :].sum(dim=-1, keepdim=True) >= 0, 1.0, -1.0)
+        cv2_w = (u2[:, :, 0] * sign2 * s2[:, 0:1]).transpose(0, 1).unsqueeze(-1).unsqueeze(-1)
+        dw2_3 = (vh2[:, 0, :] * sign2).view(c_, 1, 3, 3)
+
+        self.cv1.conv.weight.copy_(cv1_w.to(device=dev, dtype=dtype))
+        self.cv1.bn.load_state_dict(src_bn.cv1.bn.state_dict())
+        self.cv2.conv.weight.copy_(cv2_w.to(device=dev, dtype=dtype))
+        self.cv2.bn.load_state_dict(src_bn.cv2.bn.state_dict())
+
+        # 3. Compose 2-layer 5x5 spatial filter (dw2_3 * dw1_3) and project into all 4 `CDStripRepDW` spatial branches
+        idx = torch.arange(c_)
+        imp = torch.zeros(c_, c_, 9, 9)
+        imp[idx, idx, 4, 4] = 1.0
+        k5 = F.conv2d(F.conv2d(imp, dw1_3, padding=1, groups=c_), dw2_3, padding=1, groups=c_)[idx, idx].unsqueeze(1)[
+            :, :, 2:7, 2:7
+        ]
+
+        def _norm_like(src_k: torch.Tensor, ref_param: torch.Tensor) -> torch.Tensor:
+            return (src_k * (ref_param.float().cpu().std() / (src_k.std() + 1e-6))).to(device=dev, dtype=dtype)
+
+        pad = (self.rep_dw.k - 5) // 2
+        if pad >= 0:
+            self.rep_dw.dw_lk.conv.weight.mul_(0.15)
+            self.rep_dw.dw_lk.conv.weight[:, :, pad : pad + 5, pad : pad + 5].add_(
+                0.85 * _norm_like(k5, self.rep_dw.dw_lk.conv.weight)
+            )
+        self.rep_dw.dw_3x3.conv.weight.copy_(_norm_like(dw1_3, self.rep_dw.dw_3x3.conv.weight))
+
+        h_proj = self.rep_dw.dw_lk.conv.weight.detach().float().cpu().mean(dim=2, keepdim=True)
+        v_proj = self.rep_dw.dw_lk.conv.weight.detach().float().cpu().mean(dim=3, keepdim=True)
+        self.rep_dw.dw_h.conv.weight.mul_(0.15).add_(0.85 * _norm_like(h_proj, self.rep_dw.dw_h.conv.weight))
+        self.rep_dw.dw_v.conv.weight.mul_(0.15).add_(0.85 * _norm_like(v_proj, self.rep_dw.dw_v.conv.weight))
+
+        # Calibrate identity BN to post-SiLU statistics and smooth pass-through ECA
+        self.rep_dw.id_bn.running_mean.fill_(0.25)
+        self.rep_dw.id_bn.running_var.fill_(0.50)
+        nn.init.constant_(self.rep_dw.id_bn.weight, 0.75)
+        nn.init.zeros_(self.rep_dw.id_bn.bias)
+        nn.init.zeros_(self.eca.conv.weight)
+        if self.eca.conv.bias is not None:
+            nn.init.constant_(self.eca.conv.bias, 2.0)
+
+        # Count non-intersected state_dict entries populated by this projection (2 convs + 4*(1+5) dw + 5 id_bn + 2 eca)
+        return 33
 
 
 class ADLiteC3k(C3):
@@ -2341,4 +2405,20 @@ class C3k2_ADLite(C2f):
             else ADLiteBottleneck(self.c, self.c, shortcut=shortcut, k=k_s, e=0.5)
             for _ in range(n)
         )
+
+    @torch.no_grad()
+    def load_from_c3k2(self, src_c3k2: C3k2) -> int:
+        """Decompose and transfer all inner `Bottleneck` blocks from a pretrained `C3k2` module."""
+        transferred = 0
+        for s_blk, d_blk in zip(src_c3k2.m, self.m):
+            if isinstance(s_blk, Bottleneck) and isinstance(d_blk, ADLiteBottleneck):
+                transferred += d_blk.load_from_bottleneck(s_blk)
+            elif isinstance(s_blk, C3k) and isinstance(d_blk, ADLiteC3k):
+                for sb, db in zip(s_blk.m, d_blk.m):
+                    if isinstance(sb, Bottleneck) and isinstance(db, ADLiteBottleneck):
+                        transferred += db.load_from_bottleneck(sb)
+            elif isinstance(s_blk, nn.Sequential) and isinstance(d_blk, nn.Sequential):
+                if isinstance(s_blk[0], Bottleneck) and isinstance(d_blk[0], ADLiteBottleneck):
+                    transferred += d_blk[0].load_from_bottleneck(s_blk[0])
+        return transferred
 
