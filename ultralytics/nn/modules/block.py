@@ -48,7 +48,6 @@ __all__ = (
     "CDStripRepDW",
     "ContrastiveHead",
     "ECAGate",
-    "SCGate",
     "GhostBottleneck",
     "HGBlock",
     "HGStem",
@@ -2132,10 +2131,10 @@ class RealNVP(nn.Module):
 
 
 class ECAGate(nn.Module):
-    """Efficient Channel Attention (ECA) gate for ultra-lightweight chromatic channel recalibration."""
+    """Residual-centered Efficient Channel Attention (ECA) gate initialized as an exact identity mapping."""
 
     def __init__(self, k_size: int = 3):
-        """Initialize ECAGate with a 1D convolution across channel statistics.
+        """Initialize ECAGate with a zero-initialized 1D convolution across channel statistics.
 
         Args:
             k_size (int): Kernel size of the 1D channel convolution.
@@ -2143,38 +2142,13 @@ class ECAGate(nn.Module):
         super().__init__()
         self.pool = nn.AdaptiveAvgPool2d(1)
         self.conv = nn.Conv1d(1, 1, kernel_size=k_size, padding=k_size // 2, bias=False)
+        nn.init.zeros_(self.conv.weight)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Apply channel-wise attention gating to the input feature map."""
+        """Apply identity-centered channel-wise attention gating in range (0, 2)."""
         w = self.pool(x).squeeze(-1).transpose(-1, -2)
-        w = self.conv(w).transpose(-1, -2).unsqueeze(-1).sigmoid()
-        return x * w
-
-
-class SCGate(nn.Module):
-    """Dual-domain Spatial-Channel Foreground Gate to suppress background clutter while recalibrating channels."""
-
-    def __init__(self, k_ch: int = 3, k_sp: int = 7):
-        """Initialize SCGate with 1D channel attention and 2D spatial foreground gating.
-
-        Args:
-            k_ch (int): Kernel size for 1D channel convolution.
-            k_sp (int): Kernel size for 2D spatial foreground mask convolution.
-        """
-        super().__init__()
-        self.pool = nn.AdaptiveAvgPool2d(1)
-        self.ch_conv = nn.Conv1d(1, 1, kernel_size=k_ch, padding=k_ch // 2, bias=False)
-        self.sp_conv = nn.Conv2d(2, 1, kernel_size=k_sp, padding=k_sp // 2, bias=True)
-        nn.init.zeros_(self.sp_conv.weight)
-        nn.init.constant_(self.sp_conv.bias, 1.0)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Apply channel recalibration followed by spatial foreground suppression."""
-        wc = self.pool(x).squeeze(-1).transpose(-1, -2)
-        wc = self.ch_conv(wc).transpose(-1, -2).unsqueeze(-1).sigmoid()
-        x = x * wc
-        ws = torch.cat((x.mean(dim=1, keepdim=True), x.amax(dim=1, keepdim=True)), dim=1)
-        return x * self.sp_conv(ws).sigmoid()
+        w = self.conv(w).transpose(-1, -2).unsqueeze(-1).tanh()
+        return x * (1.0 + w)
 
 
 class CDStripRepDW(nn.Module):
@@ -2208,10 +2182,12 @@ class CDStripRepDW(nn.Module):
         self.cd_bn = nn.BatchNorm2d(c)
 
         self.id_bn = nn.BatchNorm2d(c)
-        # Scale 5 parallel BN branches by 1/sqrt(5) at init to preserve unit variance and prevent FP16 overflow
-        branch_scale = 1.0 / math.sqrt(5.0)
-        for bn in (self.dw_lk.bn, self.dw_h.bn, self.dw_v.bn, self.cd_bn, self.id_bn):
-            nn.init.constant_(bn.weight, branch_scale)
+        # Keep full Kaiming conv weights (healthy running_var) while weighting identity/primary paths smoothly at init
+        nn.init.constant_(self.id_bn.weight, 0.7)
+        nn.init.constant_(self.dw_lk.bn.weight, 0.4)
+        nn.init.constant_(self.cd_bn.weight, 0.25)
+        nn.init.constant_(self.dw_h.bn.weight, 0.15)
+        nn.init.constant_(self.dw_v.bn.weight, 0.15)
         self.act = nn.SiLU()
 
     def _get_cd_kernel(self) -> torch.Tensor:
@@ -2283,7 +2259,7 @@ class CDStripRepDW(nn.Module):
 
 
 class ADLiteBottleneck(nn.Module):
-    """Partial-Channel Dual-Scale Rep-DW Bottleneck with Spatial-Channel Foreground Gate and Zero-Centered MLP."""
+    """Sandwiched Partial Rep-DW Bottleneck (`PW1 -> Partial-CDStripRepDW -> PW2 -> ECAGate`) matching YOLO26."""
 
     def __init__(
         self,
@@ -2292,9 +2268,9 @@ class ADLiteBottleneck(nn.Module):
         shortcut: bool = True,
         k: int = 5,
         r: float = 0.5,
-        e_pw: float = 0.75,
+        e: float = 0.5,
     ):
-        """Initialize ADLiteBottleneck.
+        """Initialize ADLiteBottleneck with exact `Bottleneck(c1, c2, e)` channel alignment.
 
         Args:
             c1 (int): Input channels.
@@ -2302,35 +2278,32 @@ class ADLiteBottleneck(nn.Module):
             shortcut (bool): Whether to use residual shortcut connection when `c1 == c2`.
             k (int): Odd kernel size for `CDStripRepDW`.
             r (float): Partial channel ratio routed through spatial `CDStripRepDW` (0 < r <= 1).
-            e_pw (float): Channel ratio for the 2-layer chromatic pointwise MLP (`pw1 -> SCGate -> pw2(act=False)`).
+            e (float): Hidden channel ratio matching YOLO26 `Bottleneck` (`0.5` in shallow, `1.0` inside `ADLiteC3k`).
         """
         super().__init__()
-        self.proj = Conv(c1, c2, 1, 1) if c1 != c2 else nn.Identity()
-        self.c_sp = max(int(c2 * r), 1)
-        self.c_id = c2 - self.c_sp
-        c_mid = max(int(c2 * e_pw), 8)
+        c_ = max(int(c2 * e), 8)
+        self.c_sp = max(int(c_ * r), 1)
+        self.c_id = c_ - self.c_sp
+        self.pw1 = Conv(c1, c_, 1, 1)
         self.rep_dw = CDStripRepDW(self.c_sp, k=k)
-        self.pw1 = Conv(c2, c_mid, 1, 1, act=True)
-        self.gate = SCGate(k_ch=3, k_sp=7)
-        # Linear (act=False) final projection enables negative residual values to actively suppress background FPs
-        self.pw2 = Conv(c_mid, c2, 1, 1, act=False)
-        nn.init.constant_(self.pw2.bn.weight, 0.5)
+        self.pw2 = Conv(c_, c2, 1, 1)
+        self.eca = ECAGate(k_size=3)
         self.add = shortcut and c1 == c2
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Apply partial re-parameterizable depthwise extraction, foreground gating, and zero-centered channel MLP."""
-        h = self.proj(x)
+        """Mix chromatic channels (`pw1`), extract multi-scale spatial contrast (`rep_dw`), and project (`pw2`)."""
+        h = self.pw1(x)
         if self.c_id > 0:
             h_sp, h_id = h.split((self.c_sp, self.c_id), dim=1)
             y = torch.cat((self.rep_dw(h_sp), h_id), dim=1)
         else:
             y = self.rep_dw(h)
-        y = self.pw2(self.gate(self.pw1(y)))
+        y = self.eca(self.pw2(y))
         return x + y if self.add else y
 
 
 class ADLiteC3k(C3):
-    """CSP sub-block stacking `ADLiteBottleneck` modules with large re-parameterizable kernels."""
+    """CSP sub-block stacking `ADLiteBottleneck` modules with large re-parameterizable kernels (`k=9`)."""
 
     def __init__(
         self,
@@ -2340,7 +2313,7 @@ class ADLiteC3k(C3):
         shortcut: bool = True,
         g: int = 1,
         e: float = 0.5,
-        k: int = 7,
+        k: int = 9,
         r: float = 0.5,
     ):
         """Initialize ADLiteC3k module.
@@ -2357,7 +2330,7 @@ class ADLiteC3k(C3):
         """
         super().__init__(c1, c2, n, shortcut, g, e)
         c_ = int(c2 * e)
-        self.m = nn.Sequential(*(ADLiteBottleneck(c_, c_, shortcut=shortcut, k=k, r=r) for _ in range(n)))
+        self.m = nn.Sequential(*(ADLiteBottleneck(c_, c_, shortcut=shortcut, k=k, r=r, e=1.0) for _ in range(n)))
 
 
 class C3k2_ADLite(C2f):
@@ -2374,8 +2347,8 @@ class C3k2_ADLite(C2f):
         g: int = 1,
         shortcut: bool = True,
         k_s: int = 5,
-        k_d: int = 7,
-        r_s: float = 0.25,
+        k_d: int = 9,
+        r_s: float = 0.5,
         r_d: float = 0.5,
     ):
         """Initialize C3k2_ADLite module.
@@ -2397,13 +2370,13 @@ class C3k2_ADLite(C2f):
         super().__init__(c1, c2, n, shortcut, g, e)
         self.m = nn.ModuleList(
             nn.Sequential(
-                ADLiteBottleneck(self.c, self.c, shortcut=shortcut, k=k_d, r=r_d),
+                ADLiteBottleneck(self.c, self.c, shortcut=shortcut, k=k_d, r=r_d, e=0.5),
                 PSABlock(self.c, attn_ratio=0.5, num_heads=max(self.c // 64, 1)),
             )
             if attn
             else ADLiteC3k(self.c, self.c, 2, shortcut=shortcut, g=g, k=k_d, r=r_d)
             if c3k
-            else ADLiteBottleneck(self.c, self.c, shortcut=shortcut, k=k_s, r=r_s)
+            else ADLiteBottleneck(self.c, self.c, shortcut=shortcut, k=k_s, r=r_s, e=0.5)
             for _ in range(n)
         )
 

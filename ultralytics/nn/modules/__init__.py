@@ -62,7 +62,6 @@ from .block import (
     RepVGGDW,
     ResNetLayer,
     SCDown,
-    SCGate,
     TorchVision,
 )
 from .conv import (
@@ -188,7 +187,6 @@ __all__ = (
     "RepVGGDW",
     "ResNetLayer",
     "SCDown",
-    "SCGate",
     "Segment",
     "Segment26",
     "SemanticSegment",

@@ -1,9 +1,9 @@
 # Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
 
-# ADLite-YOLO26 v2 object detection model optimized for high-resolution (imgsz=1600) plant leaf disease detection
-# Replaces standard C3k2 bottlenecks with scale-decoupled C3k2_ADLite:
-#   - Shallow stages (P2/P3): low-MAC partial (r=0.25) 5x5 CDStripRepDW + SCGate + 2-layer zero-centered MLP
-#   - Deep stages (P4/P5 & Neck): partial (r=0.5) 7x7 CDStripRepDW + SCGate + 2-layer zero-centered MLP
+# ADLite-YOLO26 object detection model optimized for high-resolution (imgsz=1600) plant leaf disease detection
+# Replaces standard C3k2 bottlenecks with scale-decoupled C3k2_ADLite (Sandwiched PW1 -> Partial-CDStripRepDW -> PW2):
+#   - Shallow stages (P2/P3): partial (r=0.5) 5x5 CDStripRepDW + Identity-ECAGate for chromatic micro-lesion contrast
+#   - Deep stages (P4/P5 & Neck): partial (r=0.5) 9x9 CDStripRepDW + Identity-ECAGate for whole-leaf geometry
 
 # Parameters
 nc: 3 # number of classes (White-spot, Brown-spot, Yellow-leaf)

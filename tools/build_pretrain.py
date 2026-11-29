@@ -36,56 +36,48 @@ IMG_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".heic", ".heif"}
 
 
 def decompose_bottleneck_to_adlite(t_bn: Bottleneck, s_bn: ADLiteBottleneck) -> None:
-    """Initialize an `ADLiteBottleneck` analytically from a pretrained teacher `Bottleneck` via impulse + SVD."""
+    """Transfer exact 1-to-1 channel projections (`cv1 -> pw1`, `cv2 -> pw2`) and spatial impulse into `ADLiteBottleneck`."""
     with torch.no_grad():
-        cv1 = fuse_conv_and_bn(deepcopy(t_bn.cv1.conv).cpu().float(), deepcopy(t_bn.cv1.bn).cpu().float())
-        cv2 = fuse_conv_and_bn(deepcopy(t_bn.cv2.conv).cpu().float(), deepcopy(t_bn.cv2.bn).cpu().float())
+        w1 = t_bn.cv1.conv.weight.detach().cpu().float()  # (c_, c1, 3, 3)
+        w2 = t_bn.cv2.conv.weight.detach().cpu().float()  # (c2, c_, 3, 3)
 
-        c = s_bn.pw2.conv.out_channels
-        c_mid = s_bn.pw1.conv.out_channels
-        if cv1.in_channels != c or cv2.out_channels != c:
+        if w1.shape[:2] != s_bn.pw1.conv.weight.shape[:2] or w2.shape[:2] != s_bn.pw2.conv.weight.shape[:2]:
             return
 
-        # Compute first-order 5x5 impulse response of Teacher: Conv2(SiLU(Conv1(x))) ~ 0.5 * Conv2(Conv1(x))
-        imp = torch.zeros(c, c, 9, 9)
-        idx = torch.arange(c)
-        imp[idx, idx, 4, 4] = 1.0
-        z1 = 0.5 * F.conv2d(imp, cv1.weight, bias=None, padding=1, groups=cv1.groups)
-        k5 = F.conv2d(z1, cv2.weight, bias=None, padding=1, groups=cv2.groups)[:, :, 2:7, 2:7]  # (c_out, c_in, 5, 5)
+        # 1. Exact 1-to-1 channel basis transfer: sum 3x3 kernels into 1x1 `pw1`/`pw2` and copy exact pretrained BNs!
+        w1_1x1 = w1.sum(dim=(2, 3), keepdim=True)
+        w2_1x1 = w2.sum(dim=(2, 3), keepdim=True)
+        s_bn.pw1.conv.weight.copy_(w1_1x1.to(s_bn.pw1.conv.weight.dtype))
+        s_bn.pw1.bn.load_state_dict(t_bn.cv1.bn.state_dict())
+        s_bn.pw2.conv.weight.copy_(w2_1x1.to(s_bn.pw2.conv.weight.dtype))
+        s_bn.pw2.bn.load_state_dict(t_bn.cv2.bn.state_dict())
 
-        # 1. Diagonal 5x5 spatial impulse -> center of `dw_lk` and `cd_weight`
+        # 2. Extract diagonal spatial filters from teacher 5x5 impulse into `dw_lk` & `cd_weight`
+        # Keep Kaiming weights on `dw_h` and `dw_v` (scaled via BN gamma=0.15) so `running_var` NEVER collapses to 1e-6!
+        c_ = w1.shape[0]
         c_sp = s_bn.c_sp
         sp_idx = torch.arange(c_sp)
-        k_diag = k5[sp_idx, sp_idx].unsqueeze(1)  # (c_sp, 1, 5, 5)
+        # Per-channel spatial template from cv1 & cv2 diagonal 3x3 filters convolved -> (c_sp, 1, 5, 5)
+        d1 = w1[sp_idx, sp_idx % w1.shape[1]].unsqueeze(1)  # (c_sp, 1, 3, 3)
+        d2 = w2[sp_idx % w2.shape[0], sp_idx].unsqueeze(1)  # (c_sp, 1, 3, 3)
+        imp = torch.zeros(c_sp, c_sp, 9, 9)
+        imp[sp_idx, sp_idx, 4, 4] = 1.0
+        z1 = F.conv2d(imp, d1, padding=1, groups=c_sp)
+        k_diag = F.conv2d(z1, d2, padding=1, groups=c_sp)[sp_idx, sp_idx].unsqueeze(1)[:, :, 2:7, 2:7]  # (c_sp, 1, 5, 5)
 
-        s_bn.rep_dw.dw_lk.conv.weight.zero_()
+        target_std = s_bn.rep_dw.dw_lk.conv.weight.std()
+        k_norm = k_diag * (target_std / (k_diag.std() + 1e-6))
         pad = (s_bn.rep_dw.k - 5) // 2
         if pad >= 0:
-            s_bn.rep_dw.dw_lk.conv.weight[:, :, pad : pad + 5, pad : pad + 5].copy_(
-                k_diag.to(s_bn.rep_dw.dw_lk.conv.weight.dtype)
+            s_bn.rep_dw.dw_lk.conv.weight[:, :, pad : pad + 5, pad : pad + 5].mul_(0.3).add_(
+                (0.7 * k_norm).to(s_bn.rep_dw.dw_lk.conv.weight.dtype)
             )
-        s_bn.rep_dw.cd_weight.copy_((0.25 * k_diag[:, :, 1:4, 1:4]).to(s_bn.rep_dw.cd_weight.dtype))
-        s_bn.rep_dw.dw_h.conv.weight.normal_(0.0, 1e-3)
-        s_bn.rep_dw.dw_v.conv.weight.normal_(0.0, 1e-3)
+        cd_patch = k_diag[:, :, 1:4, 1:4]
+        cd_norm = cd_patch * (s_bn.rep_dw.cd_weight.std() / (cd_patch.std() + 1e-6))
+        s_bn.rep_dw.cd_weight.mul_(0.3).add_((0.7 * cd_norm).to(s_bn.rep_dw.cd_weight.dtype))
 
-        # 2. Rank-`c_mid` SVD of cross-channel DC matrix -> `pw1` (c -> c_mid) and `pw2` (c_mid -> c)
-        m_dc = k5.sum(dim=(2, 3))  # (c_out, c_in)
-        u, s_vals, vh = torch.linalg.svd(m_dc, full_matrices=False)
-        r_svd = min(c_mid, c)
-        s_sqrt = s_vals[:r_svd].clamp(min=1e-6).sqrt()
-        w1_svd = (s_sqrt.unsqueeze(1) * vh[:r_svd, :]).unsqueeze(-1).unsqueeze(-1)  # (r_svd, c, 1, 1)
-        w2_svd = (u[:, :r_svd] * s_sqrt.unsqueeze(0)).unsqueeze(-1).unsqueeze(-1)  # (c, r_svd, 1, 1)
-
-        s1 = s_bn.pw1.conv.weight[:r_svd].std() / (w1_svd.std() + 1e-6)
-        s2 = s_bn.pw2.conv.weight[:, :r_svd].std() / (w2_svd.std() + 1e-6)
-        s_bn.pw1.conv.weight[:r_svd].mul_(0.2).add_((0.8 * s1 * w1_svd).to(s_bn.pw1.conv.weight.dtype))
-        s_bn.pw2.conv.weight[:, :r_svd].mul_(0.2).add_((0.8 * s2 * w2_svd).to(s_bn.pw2.conv.weight.dtype))
-
-        # 3. Initialize SCGate for smooth channel pass-through + neutral spatial foreground mask
-        s_bn.gate.ch_conv.weight.zero_()
-        s_bn.gate.ch_conv.weight[0, 0, s_bn.gate.ch_conv.kernel_size[0] // 2] = 2.0
-        s_bn.gate.sp_conv.weight.zero_()
-        s_bn.gate.sp_conv.bias.fill_(1.0)
+        # 3. Identity-centered ECA gate (0 -> 1.0 + tanh(0) = 1.0 exact pass-through)
+        s_bn.eca.conv.weight.zero_()
 
 
 def apply_analytical_init(teacher: DetectionModel, student: DetectionModel) -> int:
@@ -147,25 +139,6 @@ def ensure_coco_val2017(cache_dir: Path) -> Path:
         cache_dir.mkdir(parents=True, exist_ok=True)
         safe_download("http://images.cocodataset.org/zips/val2017.zip", dir=cache_dir, unzip=True, delete=True)
     return val_dir
-
-
-def head_distill_loss(s_preds: dict, t_preds: dict) -> torch.Tensor:
-    """Calibrate student classification background suppression and foreground box regression against teacher head."""
-    t_one2many = t_preds["one2many"] if "one2many" in t_preds else t_preds
-    s_one2many = s_preds["one2many"] if "one2many" in s_preds else s_preds
-
-    s_scores = s_one2many["scores"].float()
-    t_probs = t_one2many["scores"].float().detach().sigmoid()
-    # Focal-weighted BCE suppresses background false positives while emphasizing confident teacher detections
-    weight = (t_probs - s_scores.detach().sigmoid()).abs().pow(1.5) + 0.05
-    cls_loss = (F.binary_cross_entropy_with_logits(s_scores, t_probs, reduction="none") * weight).mean() * 10.0
-
-    fg_weight = t_probs.amax(dim=1, keepdim=True)  # (B, 1, A)
-    box_loss = (
-        F.smooth_l1_loss(s_one2many["boxes"].float(), t_one2many["boxes"].float().detach(), reduction="none")
-        * fg_weight
-    ).sum() / (fg_weight.sum() * 4.0 + 1e-6)
-    return cls_loss + box_loss
 
 
 def normalized_feat_loss(s_feat: torch.Tensor, t_feat: torch.Tensor) -> torch.Tensor:
@@ -269,16 +242,14 @@ def build_pretrain(
                     s_feats.clear()
 
                     with torch.no_grad(), torch.amp.autocast(dev.type, enabled=(dev.type == "cuda")):
-                        t_out = teacher(imgs)
-                        t_raw = t_out[1] if isinstance(t_out, tuple) else t_out
+                        _ = teacher(imgs)
 
                     optimizer.zero_grad(set_to_none=True)
                     with torch.amp.autocast(dev.type, enabled=(dev.type == "cuda")):
-                        s_raw = student(imgs)
-                        feat_loss = sum(normalized_feat_loss(s_feats[k], t_feats[k]) for k in align_indices) / len(
+                        _ = student(imgs)
+                        loss = sum(normalized_feat_loss(s_feats[k], t_feats[k]) for k in align_indices) / len(
                             align_indices
                         )
-                        loss = feat_loss + 0.5 * head_distill_loss(s_raw, t_raw)
 
                     scaler.scale(loss).backward()
                     scaler.unscale_(optimizer)
