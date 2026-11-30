@@ -34,6 +34,7 @@ __all__ = (
     "Attention",
     "BNContrastiveHead",
     "Bottleneck",
+    "Bottleneck3",
     "BottleneckCSP",
     "C2f",
     "C2fAttn",
@@ -41,9 +42,11 @@ __all__ = (
     "C2fPSA",
     "C3Ghost",
     "C3k2",
+    "C3k2_3",
     "C3k2_ADLite",
     "C3k2_RepCD",
     "C3k2_light",
+    "C3k_3",
     "C3k_light",
     "C3x",
     "CBFuse",
@@ -2911,4 +2914,93 @@ class COStemP2(nn.Module):
         if hasattr(self, "bn"):
             self.conv = fuse_conv_and_bn(self.conv, self.bn)
             delattr(self, "bn")
+
+
+class Bottleneck3(nn.Module):
+    """3-layer dense bottleneck (`3x3 cv1 -> [h + 3x3 cv_mid] -> 3x3 cv2`) preserving exact `cv1`/`cv2` weight load."""
+
+    def __init__(self, c1: int, c2: int, shortcut: bool = True, g: int = 1, k: tuple = (3, 3), e: float = 0.5):
+        """Initialize Bottleneck3 module.
+
+        Args:
+            c1 (int): Input channels.
+            c2 (int): Output channels.
+            shortcut (bool): Whether to use outer shortcut connection when `c1 == c2`.
+            g (int): Groups for convolutions.
+            k (tuple): Kernel sizes of `cv1` and `cv_mid`/`cv2`.
+            e (float): Hidden channel expansion ratio.
+        """
+        super().__init__()
+        c_ = int(c2 * e)
+        self.cv1 = Conv(c1, c_, k[0], 1)
+        self.cv_mid = Conv(c_, c_, k[1], 1, g=g)
+        nn.init.constant_(self.cv_mid.bn.weight, 0.05)
+        self.cv2 = Conv(c_, c2, k[1], 1, g=g)
+        self.add = shortcut and c1 == c2
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply 3-layer dense bottleneck with internal residual shortcut around `cv_mid`."""
+        h = self.cv1(x)
+        y = self.cv2(h + self.cv_mid(h))
+        return x + y if self.add else y
+
+
+class C3k_3(C3):
+    """CSP sub-block stacking 3-layer dense `Bottleneck3` modules."""
+
+    def __init__(self, c1: int, c2: int, n: int = 1, shortcut: bool = True, g: int = 1, e: float = 0.5, k: int = 3):
+        """Initialize C3k_3 module.
+
+        Args:
+            c1 (int): Input channels.
+            c2 (int): Output channels.
+            n (int): Number of `Bottleneck3` blocks.
+            shortcut (bool): Whether to use shortcut connections.
+            g (int): Groups for convolutions.
+            e (float): Hidden channel expansion ratio.
+            k (int): Kernel size.
+        """
+        super().__init__(c1, c2, n, shortcut, g, e)
+        c_ = int(c2 * e)
+        self.m = nn.Sequential(*(Bottleneck3(c_, c_, shortcut, g, k=(k, k), e=1.0) for _ in range(n)))
+
+
+class C3k2_3(C2f):
+    """`C3k2` variant using 3-layer dense `Bottleneck3` and `C3k_3` for deeper multi-scale spatial refinement."""
+
+    def __init__(
+        self,
+        c1: int,
+        c2: int,
+        n: int = 1,
+        c3k: bool = False,
+        e: float = 0.5,
+        attn: bool = False,
+        g: int = 1,
+        shortcut: bool = True,
+    ):
+        """Initialize C3k2_3 module.
+
+        Args:
+            c1 (int): Input channels.
+            c2 (int): Output channels.
+            n (int): Number of blocks.
+            c3k (bool): Whether to use `C3k_3` blocks.
+            e (float): Hidden channel expansion ratio.
+            attn (bool): Whether to pair `Bottleneck3` with `PSABlock` attention.
+            g (int): Groups for convolutions.
+            shortcut (bool): Whether to use shortcut connections.
+        """
+        super().__init__(c1, c2, n, shortcut, g, e)
+        self.m = nn.ModuleList(
+            nn.Sequential(
+                Bottleneck3(self.c, self.c, shortcut, g),
+                PSABlock(self.c, attn_ratio=0.5, num_heads=max(self.c // 64, 1)),
+            )
+            if attn
+            else C3k_3(self.c, self.c, 2, shortcut, g)
+            if c3k
+            else Bottleneck3(self.c, self.c, shortcut, g)
+            for _ in range(n)
+        )
 

@@ -35,6 +35,7 @@ from ultralytics.nn.modules import (
     ADLiteC3k,
     ADown,
     Bottleneck,
+    Bottleneck3,
     BottleneckCSP,
     C2f,
     C2fAttn,
@@ -42,9 +43,11 @@ from ultralytics.nn.modules import (
     C2fPSA,
     C3Ghost,
     C3k2,
+    C3k2_3,
     C3k2_ADLite,
     C3k2_RepCD,
     C3k2_light,
+    C3k_3,
     C3k_light,
     C3x,
     CBFuse,
@@ -2111,6 +2114,7 @@ def parse_model(d, ch, verbose=True):
             ConvTranspose,
             GhostConv,
             Bottleneck,
+            Bottleneck3,
             GhostBottleneck,
             SPP,
             SPPF,
@@ -2123,11 +2127,13 @@ def parse_model(d, ch, verbose=True):
             C2,
             C2f,
             C3k2,
+            C3k2_3,
             C3k2_ADLite,
             C3k2_light,
             C3k2_RepCD,
             ADLiteBottleneck,
             ADLiteC3k,
+            C3k_3,
             DWBottleneck,
             C3k_light,
             RepCDBottleneck,
@@ -2159,10 +2165,12 @@ def parse_model(d, ch, verbose=True):
             C2,
             C2f,
             C3k2,
+            C3k2_3,
             C3k2_ADLite,
             C3k2_light,
             C3k2_RepCD,
             ADLiteC3k,
+            C3k_3,
             C3k_light,
             RepCDC3k,
             C2fAttn,
@@ -2210,7 +2218,7 @@ def parse_model(d, ch, verbose=True):
             if m in repeat_modules:
                 args.insert(2, n)  # number of repeats
                 n = 1
-            if m in {C3k2, C3k2_ADLite, C3k2_light, C3k2_RepCD}:  # for M/L/X sizes
+            if m in {C3k2, C3k2_3, C3k2_ADLite, C3k2_light, C3k2_RepCD}:  # for M/L/X sizes
                 legacy = False
                 if scale in {"m", "l", "x"}:
                     args[3:4] = [True]  # slice assignment also supplies c3k when the YAML omits it
