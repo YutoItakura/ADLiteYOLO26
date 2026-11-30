@@ -2710,7 +2710,7 @@ class RepCDConv(nn.Module):
 
 
 class RepCDBottleneck(nn.Module):
-    """Enhanced dense bottleneck using two `RepCDConv` layers with zero inference parameter/GFLOPs overhead."""
+    """Enhanced dense bottleneck (`3x3 Conv -> RepCDConv`) with zero inference parameter/GFLOPs overhead."""
 
     def __init__(self, c1: int, c2: int, shortcut: bool = True, g: int = 1, e: float = 0.5):
         """Initialize RepCDBottleneck module.
@@ -2724,23 +2724,20 @@ class RepCDBottleneck(nn.Module):
         """
         super().__init__()
         c_ = int(c2 * e)
-        self.cv1 = RepCDConv(c1, c_, 3, 1, g=1)
+        self.cv1 = Conv(c1, c_, 3, 1)
         self.cv2 = RepCDConv(c_, c2, 3, 1, g=g)
         self.add = shortcut and c1 == c2
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Apply multi-branch re-parameterizable dense bottleneck with optional shortcut."""
+        """Apply `3x3 Conv` denoising followed by `RepCDConv` multi-branch extraction and optional shortcut."""
         return x + self.cv2(self.cv1(x)) if self.add else self.cv2(self.cv1(x))
 
     @torch.no_grad()
     def load_from_bottleneck(self, src_bn: Bottleneck) -> int:
-        """Initialize auxiliary branches from the already-loaded primary 3x3 `cv1` and `cv2` kernels."""
-        if (
-            self.cv1.conv.weight.shape != src_bn.cv1.conv.weight.shape
-            or self.cv2.conv.weight.shape != src_bn.cv2.conv.weight.shape
-        ):
+        """Initialize auxiliary branches of `cv2` from the already-loaded primary 3x3 kernel."""
+        if self.cv2.conv.weight.shape != src_bn.cv2.conv.weight.shape:
             return 0
-        return self.cv1.init_aux_from_main() + self.cv2.init_aux_from_main()
+        return self.cv2.init_aux_from_main()
 
 
 class RepCDC3k(C3):
