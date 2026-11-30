@@ -50,6 +50,8 @@ from ultralytics.nn.modules import (
     CBFuse,
     CBLinear,
     CDStripRepDW,
+    COStemP1,
+    COStemP2,
     Classify,
     Concat,
     Conv,
@@ -282,7 +284,7 @@ class BaseModel(torch.nn.Module):
                 if isinstance(m, RepConv):
                     m.fuse_convs()
                     m.forward = m.forward_fuse  # update forward
-                if isinstance(m, (RepVGGDW, CDStripRepDW, RepCDConv)):
+                if isinstance(m, (RepVGGDW, CDStripRepDW, RepCDConv, COStemP1, COStemP2)):
                     m.fuse()
                     m.forward = m.forward_fuse
                 if isinstance(m, Detect):
@@ -294,7 +296,7 @@ class BaseModel(torch.nn.Module):
     def is_fused(self):
         """Return True once fuse() has nothing left to do."""
         return not any(
-            (isinstance(m, (Conv, ConvTranspose)) and hasattr(m, "bn"))
+            (isinstance(m, (Conv, ConvTranspose, COStemP1, COStemP2)) and hasattr(m, "bn"))
             or (isinstance(m, (RepConv, RepVGGDW)) and hasattr(m, "conv1"))
             or (isinstance(m, (CDStripRepDW, RepCDConv)) and hasattr(m, "cd_bn"))
             or (isinstance(m, Detect) and m.cv2 is not None and getattr(m, "one2one_cv2", None) is not None)
@@ -2104,6 +2106,8 @@ def parse_model(d, ch, verbose=True):
         {
             Classify,
             Conv,
+            COStemP1,
+            COStemP2,
             ConvTranspose,
             GhostConv,
             Bottleneck,

@@ -11,7 +11,7 @@ from torch import nn
 
 from ultralytics.utils.torch_utils import fuse_conv_and_bn
 
-from .conv import Conv, DWConv, GhostConv, LightConv, RepConv, autopad
+from .conv import ChannelAttention, Conv, DWConv, GhostConv, LightConv, RepConv, autopad
 from .transformer import TransformerBlock
 
 __all__ = (
@@ -49,6 +49,8 @@ __all__ = (
     "CBFuse",
     "CBLinear",
     "CDStripRepDW",
+    "COStemP1",
+    "COStemP2",
     "ContrastiveHead",
     "DWBottleneck",
     "ECAGate",
@@ -2813,4 +2815,100 @@ class C3k2_RepCD(C2f):
                 if isinstance(s_blk[0], Bottleneck) and isinstance(d_blk[0], RepCDBottleneck):
                     transferred += d_blk[0].load_from_bottleneck(s_blk[0])
         return transferred
+
+
+class COStemP1(nn.Module):
+    """Stage-1 dual-stream stem (`P1/2`) pairing RGB `Conv` with an illumination-invariant color-opponent stream."""
+
+    def __init__(self, c1: int, c2: int):
+        """Initialize COStemP1 module.
+
+        Args:
+            c1 (int): Input image channels (3 for RGB).
+            c2 (int): Output channels per stream (`c2` RGB + `c2` Opponent concatenated along dim=1).
+        """
+        super().__init__()
+        assert c1 == 3, f"COStemP1 expects 3-channel RGB input, got c1={c1}."
+        # Keep `self.conv` + `self.bn` identical to official `model.0` so `yolo26*.pt` loads 100% directly
+        self.conv = nn.Conv2d(c1, c2, 3, 2, 1, bias=False)
+        self.bn = nn.BatchNorm2d(c2)
+        self.act = Conv.default_act
+
+        # Parallel 5-channel illumination-normalized color-opponent stream (R-G, Y-B, ExG, local dR-G, local dY-B)
+        self.opp_p1 = Conv(5, c2, 3, 2)
+        self.opp_mix = Conv(c2, c2, 1, 1)
+
+    @staticmethod
+    def _compute_opponent(x: torch.Tensor) -> torch.Tensor:
+        """Compute 5 illumination-normalized color-opponent and full-res micro-contrast maps in FP32-safe precision."""
+        r, g, b = x[:, 0:1].float(), x[:, 1:2].float(), x[:, 2:3].float()
+        denom = (r + g + b).clamp(min=1e-3)
+        o_rg = (r - g) / denom
+        o_yb = (0.5 * (r + g) - b) / denom
+        o_exg = (g - 0.5 * (r + b)) / denom
+        rg_yb = torch.cat((o_rg, o_yb), dim=1)
+        local_contrast = rg_yb - F.avg_pool2d(rg_yb, kernel_size=3, stride=1, padding=1)
+        return torch.cat((o_rg, o_yb, o_exg, local_contrast), dim=1).to(x.dtype)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Extract paired `(RGB, Color-Opponent)` P1/2 features concatenated along the channel axis."""
+        f_rgb = self.act(self.bn(self.conv(x)))
+        f_opp = self.opp_mix(self.opp_p1(self._compute_opponent(x)))
+        return torch.cat((f_rgb, f_opp), dim=1)
+
+    def forward_fuse(self, x: torch.Tensor) -> torch.Tensor:
+        """Run fused P1/2 dual-stream extraction."""
+        f_rgb = self.act(self.conv(x))
+        f_opp = self.opp_mix(self.opp_p1(self._compute_opponent(x)))
+        return torch.cat((f_rgb, f_opp), dim=1)
+
+    @torch.no_grad()
+    def fuse(self) -> None:
+        """Fuse primary RGB `self.conv` and `self.bn` for inference."""
+        if hasattr(self, "bn"):
+            self.conv = fuse_conv_and_bn(self.conv, self.bn)
+            delattr(self, "bn")
+
+
+class COStemP2(nn.Module):
+    """Stage-2 dual-stream stem (`P2/4`) fusing the color-opponent stream residually into the exact RGB `P2` stream."""
+
+    def __init__(self, c1: int, c2: int):
+        """Initialize COStemP2 module.
+
+        Args:
+            c1 (int): Per-stream P1 channels (receives `2 * c1` concatenated tensor from `COStemP1`).
+            c2 (int): Output P2 channels.
+        """
+        super().__init__()
+        # Keep `self.conv` + `self.bn` identical to official `model.1` so `yolo26*.pt` loads 100% directly
+        self.conv = nn.Conv2d(c1, c2, 3, 2, 1, bias=False)
+        self.bn = nn.BatchNorm2d(c2)
+        self.act = Conv.default_act
+
+        self.opp_p2 = Conv(c1, c2, 3, 2)
+        self.opp_ca = ChannelAttention(c2)
+        self.opp_fuse = Conv(c2, c2, 1, 1, act=False)
+        nn.init.constant_(self.opp_fuse.bn.weight, 0.05)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Downsample both streams to P2/4 and add channel-attended color-opponent features onto RGB features."""
+        x_rgb, x_opp = x.chunk(2, dim=1)
+        f_rgb = self.act(self.bn(self.conv(x_rgb)))
+        f_opp = self.opp_fuse(self.opp_ca(self.opp_p2(x_opp)))
+        return f_rgb + f_opp
+
+    def forward_fuse(self, x: torch.Tensor) -> torch.Tensor:
+        """Run fused P2/4 dual-stream extraction and residual fusion."""
+        x_rgb, x_opp = x.chunk(2, dim=1)
+        f_rgb = self.act(self.conv(x_rgb))
+        f_opp = self.opp_fuse(self.opp_ca(self.opp_p2(x_opp)))
+        return f_rgb + f_opp
+
+    @torch.no_grad()
+    def fuse(self) -> None:
+        """Fuse primary RGB `self.conv` and `self.bn` for inference."""
+        if hasattr(self, "bn"):
+            self.conv = fuse_conv_and_bn(self.conv, self.bn)
+            delattr(self, "bn")
 
