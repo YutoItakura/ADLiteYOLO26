@@ -56,7 +56,6 @@ __all__ = (
     "COStemP2",
     "ContrastiveHead",
     "DWBottleneck",
-    "ECAGate",
     "GhostBottleneck",
     "HGBlock",
     "HGStem",
@@ -2142,26 +2141,6 @@ class RealNVP(nn.Module):
         return -0.5 * (z.float() ** 2).sum(-1) - math.log(2 * math.pi) + log_det
 
 
-class ECAGate(nn.Module):
-    """Efficient Channel Attention (ECA) gate for ultra-lightweight chromatic channel recalibration."""
-
-    def __init__(self, k_size: int = 3):
-        """Initialize ECAGate with a 1D convolution across channel statistics.
-
-        Args:
-            k_size (int): Kernel size of the 1D channel convolution.
-        """
-        super().__init__()
-        self.pool = nn.AdaptiveAvgPool2d(1)
-        self.conv = nn.Conv1d(1, 1, kernel_size=k_size, padding=k_size // 2, bias=False)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Apply channel-wise sigmoid attention gating to the input feature map."""
-        w = self.pool(x).squeeze(-1).transpose(-1, -2)
-        w = self.conv(w).transpose(-1, -2).unsqueeze(-1).sigmoid()
-        return x * w
-
-
 class CDStripRepDW(nn.Module):
     """Center-Difference and Asymmetric Strip Re-parameterizable Depthwise Convolution.
 
@@ -2199,7 +2178,7 @@ class CDStripRepDW(nn.Module):
         nn.init.constant_(self.cd_bn.weight, 0.25)
         nn.init.constant_(self.dw_h.bn.weight, 0.15)
         nn.init.constant_(self.dw_v.bn.weight, 0.15)
-        self.act = nn.SiLU()
+        self.act = Conv.default_act
 
     def _get_cd_kernel(self) -> torch.Tensor:
         """Compute the effective 3x3 center-difference depthwise kernel in FP32-safe precision."""
@@ -2270,7 +2249,7 @@ class CDStripRepDW(nn.Module):
 
 
 class ADLiteBottleneck(nn.Module):
-    """Split/concat-free v1 ADLite Bottleneck (`CDStripRepDW -> 1x1 PW -> ECAGate`) for low-MAC feature mixing."""
+    """Split/concat-free ADLite Bottleneck (`CDStripRepDW -> 1x1 PW`) for low-MAC spatial-chromatic mixing."""
 
     def __init__(
         self,
@@ -2279,7 +2258,7 @@ class ADLiteBottleneck(nn.Module):
         shortcut: bool = True,
         k: int = 5,
     ):
-        """Initialize ADLiteBottleneck without internal split or concat operations.
+        """Initialize ADLiteBottleneck without internal split, concat, or global pooling gates.
 
         Args:
             c1 (int): Input channels.
@@ -2288,20 +2267,19 @@ class ADLiteBottleneck(nn.Module):
             k (int): Odd kernel size for `CDStripRepDW`.
         """
         super().__init__()
-        self.proj = Conv(c1, c2, 1, 1) if c1 != c2 else nn.Identity()
+        self.proj = Conv(c1, c2, 1, 1) if c1 != c2 else None
         self.rep_dw = CDStripRepDW(c2, k=k)
         self.pw = Conv(c2, c2, 1, 1)
-        self.eca = ECAGate(k_size=3)
         self.add = shortcut and c1 == c2
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Apply contiguous re-parameterizable depthwise extraction, 1x1 channel mixing, and ECA gating."""
-        y = self.eca(self.pw(self.rep_dw(self.proj(x))))
+        """Apply contiguous re-parameterizable depthwise extraction and 1x1 channel mixing."""
+        y = self.pw(self.rep_dw(self.proj(x) if self.proj is not None else x))
         return x + y if self.add else y
 
     @torch.no_grad()
     def load_from_bottleneck(self, src_bn: Bottleneck) -> int:
-        """Decompose a pretrained 2-layer 3x3 `Bottleneck` via 5x5 impulse response into `rep_dw`, `pw`, and `eca`."""
+        """Decompose a pretrained 2-layer 3x3 `Bottleneck` via 5x5 impulse response into `rep_dw` and `pw`."""
         c = self.pw.conv.out_channels
         if src_bn.cv1.conv.in_channels != c or src_bn.cv2.conv.out_channels != c:
             return 0
@@ -2345,10 +2323,6 @@ class ADLiteBottleneck(nn.Module):
         m_dc = k5.sum(dim=(2, 3), keepdim=True)  # (c, c, 1, 1)
         self.pw.conv.weight.mul_(0.2).add_(0.8 * _norm_like(m_dc, self.pw.conv.weight))
         self.pw.bn.load_state_dict(src_bn.cv2.bn.state_dict())
-
-        # 3. Smooth positive initial ECA gate (v1 formulation)
-        self.eca.conv.weight.zero_()
-        self.eca.conv.weight[0, 0, self.eca.conv.kernel_size[0] // 2] = 2.0
 
         return len(self.state_dict())
 

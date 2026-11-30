@@ -5,7 +5,7 @@ Pipeline:
 1. 100% Tensor Initialization via `DetectionModel.load()`:
    - Bit-for-bit copy of Stem, P2/P3 C3k2, Downsample Convs, SPPF, C2PSA, Detect head, and all C3k2 projections.
    - Analytical 2-layer 3x3 -> 5x5 impulse decomposition of every dense `Bottleneck` into `rep_dw` (`dw_lk`,
-     `cd_weight`, `dw_h`, `dw_v`), `pw`, and `eca` of split/concat-free v1 `ADLiteBottleneck`.
+     `cd_weight`, `dw_h`, `dw_v`) and `pw` of split/concat-free `ADLiteBottleneck`.
 2. Forward BatchNorm Calibration Pass on real images prior to gradient updates.
 3. Multi-Level Dense Distillation across all mid/deep stages (`C3k2_ADLite`, `SPPF`, `C2PSA`) combining:
    - Channel-Wise Softmax KL Distillation (CWD, ICCV 2021) for spatial activation map alignment,
