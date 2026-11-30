@@ -42,6 +42,7 @@ __all__ = (
     "C3Ghost",
     "C3k2",
     "C3k2_ADLite",
+    "C3k2_RepCD",
     "C3k2_light",
     "C3k_light",
     "C3x",
@@ -57,6 +58,9 @@ __all__ = (
     "ImagePoolingAttn",
     "Proto",
     "RepC3",
+    "RepCDBottleneck",
+    "RepCDC3k",
+    "RepCDConv",
     "RepNCSPELAN4",
     "RepVGGDW",
     "ResNetLayer",
@@ -2563,6 +2567,253 @@ class C3k2_light(C2f):
                         transferred += db.load_from_bottleneck(sb)
             elif isinstance(s_blk, nn.Sequential) and isinstance(d_blk, nn.Sequential):
                 if isinstance(s_blk[0], Bottleneck) and isinstance(d_blk[0], DWBottleneck):
+                    transferred += d_blk[0].load_from_bottleneck(s_blk[0])
+        return transferred
+
+
+class RepCDConv(nn.Module):
+    """Multi-branch dense re-parameterizable 3x3 convolution with zero inference overhead.
+
+    During training, combines a primary 3x3 dense conv (matching official YOLO26 `Conv` keys for exact weight load),
+    a 1x1 dense conv, orthogonal 1x3 and 3x1 dense strip convs, a learnable 3x3 dense center-difference conv for
+    micro-lesion local contrast, and an optional batch-normalized identity path (`c1 == c2 and s == 1`). At inference
+    (`fuse()`), all branches fold analytically into a single dense 3x3 `nn.Conv2d`.
+    """
+
+    def __init__(self, c1: int, c2: int, k: int = 3, s: int = 1, g: int = 1):
+        """Initialize RepCDConv module.
+
+        Args:
+            c1 (int): Input channels.
+            c2 (int): Output channels.
+            k (int): Kernel size (must be 3).
+            s (int): Stride.
+            g (int): Groups for dense convolutions.
+        """
+        super().__init__()
+        assert k == 3, f"RepCDConv requires k=3, got {k}."
+        self.c1 = c1
+        self.c2 = c2
+        self.s = s
+        self.g = g
+
+        # Primary 3x3 branch uses `self.conv` + `self.bn` so `yolo26*.pt` Bottleneck weights load 100% directly
+        self.conv = nn.Conv2d(c1, c2, 3, s, 1, groups=g, bias=False)
+        self.bn = nn.BatchNorm2d(c2)
+
+        # Parallel dense multi-scale, anisotropic strip, center-difference, and identity branches
+        self.conv_1x1 = Conv(c1, c2, 1, s, 0, g=g, act=False)
+        self.conv_h = Conv(c1, c2, (1, 3), s, (0, 1), g=g, act=False)
+        self.conv_v = Conv(c1, c2, (3, 1), s, (1, 0), g=g, act=False)
+
+        self.cd_weight = nn.Parameter(torch.empty(c2, c1 // g, 3, 3))
+        nn.init.kaiming_uniform_(self.cd_weight, a=math.sqrt(5))
+        self.cd_bias_theta = nn.Parameter(torch.zeros(c2))
+        self.cd_bn = nn.BatchNorm2d(c2)
+
+        self.id_bn = nn.BatchNorm2d(c2) if (c1 == c2 and s == 1) else None
+
+        # Gentle initial BN gamma on auxiliary branches preserves pretrained 3x3 fidelity at epoch 0 while keeping
+        # healthy Kaiming running_var and immediate step-1 gradient flow
+        for aux_bn in (self.conv_1x1.bn, self.conv_h.bn, self.conv_v.bn, self.cd_bn):
+            nn.init.constant_(aux_bn.weight, 0.05)
+        if self.id_bn is not None:
+            nn.init.constant_(self.id_bn.weight, 0.05)
+
+        self.act = Conv.default_act
+
+    def _get_cd_kernel(self) -> torch.Tensor:
+        """Compute the effective 3x3 dense center-difference kernel in FP32-safe precision."""
+        w = self.cd_weight.float()
+        theta = torch.sigmoid(self.cd_bias_theta.float()).view(-1, 1, 1, 1)
+        w_sum = w.sum(dim=(2, 3), keepdim=True)
+        return (w - F.pad(theta * w_sum, (1, 1, 1, 1))).to(self.cd_weight.dtype)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Run multi-branch dense extraction during training."""
+        y = (
+            self.bn(self.conv(x))
+            + self.conv_1x1(x)
+            + self.conv_h(x)
+            + self.conv_v(x)
+            + self.cd_bn(F.conv2d(x, self._get_cd_kernel(), stride=self.s, padding=1, groups=self.g))
+        )
+        if self.id_bn is not None:
+            y = y + self.id_bn(x)
+        return self.act(y)
+
+    def forward_fuse(self, x: torch.Tensor) -> torch.Tensor:
+        """Run single-branch dense 3x3 convolution after structural re-parameterization."""
+        return self.act(self.conv(x))
+
+    @torch.no_grad()
+    def init_aux_from_main(self) -> int:
+        """Seed auxiliary conv branches from the loaded 3x3 `self.conv` kernel and return initialized item count."""
+        w3 = self.conv.weight.detach().float().cpu()
+        dev, dtype = self.conv.weight.device, self.conv.weight.dtype
+
+        def _norm_like(src_k: torch.Tensor, ref_param: torch.Tensor) -> torch.Tensor:
+            return (src_k * (ref_param.float().cpu().std() / (src_k.std() + 1e-6))).to(device=dev, dtype=dtype)
+
+        self.conv_1x1.conv.weight.mul_(0.2).add_(0.8 * _norm_like(w3[:, :, 1:2, 1:2], self.conv_1x1.conv.weight))
+        self.conv_h.conv.weight.mul_(0.2).add_(0.8 * _norm_like(w3.mean(dim=2, keepdim=True), self.conv_h.conv.weight))
+        self.conv_v.conv.weight.mul_(0.2).add_(0.8 * _norm_like(w3.mean(dim=3, keepdim=True), self.conv_v.conv.weight))
+        self.cd_weight.mul_(0.2).add_(0.8 * _norm_like(w3, self.cd_weight))
+        return 30 if self.id_bn is not None else 25
+
+    @torch.no_grad()
+    def fuse(self) -> None:
+        """Fold all parallel 3x3, 1x1, 1x3, 3x1, center-difference, and identity branches into one 3x3 Conv2d."""
+        if not hasattr(self, "cd_bn"):
+            return
+        fused_3x3 = fuse_conv_and_bn(self.conv, self.bn)
+        fused_1x1 = (
+            fuse_conv_and_bn(self.conv_1x1.conv, self.conv_1x1.bn)
+            if hasattr(self.conv_1x1, "bn")
+            else self.conv_1x1.conv
+        )
+        fused_h = fuse_conv_and_bn(self.conv_h.conv, self.conv_h.bn) if hasattr(self.conv_h, "bn") else self.conv_h.conv
+        fused_v = fuse_conv_and_bn(self.conv_v.conv, self.conv_v.bn) if hasattr(self.conv_v, "bn") else self.conv_v.conv
+
+        cd_conv = nn.Conv2d(self.c1, self.c2, 3, self.s, 1, groups=self.g, bias=False).to(
+            device=fused_3x3.weight.device, dtype=fused_3x3.weight.dtype
+        )
+        cd_conv.weight.data.copy_(self._get_cd_kernel())
+        fused_cd = fuse_conv_and_bn(cd_conv, self.cd_bn)
+
+        w = (
+            fused_3x3.weight.data
+            + F.pad(fused_1x1.weight.data, (1, 1, 1, 1))
+            + F.pad(fused_h.weight.data, (0, 0, 1, 1))
+            + F.pad(fused_v.weight.data, (1, 1, 0, 0))
+            + fused_cd.weight.data
+        )
+        b = fused_3x3.bias.data + fused_1x1.bias.data + fused_h.bias.data + fused_v.bias.data + fused_cd.bias.data
+
+        if self.id_bn is not None:
+            id_conv = nn.Conv2d(self.c1, self.c2, 3, 1, 1, groups=self.g, bias=False).to(
+                device=fused_3x3.weight.device, dtype=fused_3x3.weight.dtype
+            )
+            nn.init.zeros_(id_conv.weight)
+            in_per_g = self.c1 // self.g
+            idx = torch.arange(self.c2, device=id_conv.weight.device)
+            id_conv.weight.data[idx, idx % in_per_g, 1, 1] = 1.0
+            fused_id = fuse_conv_and_bn(id_conv, self.id_bn)
+            w = w + fused_id.weight.data
+            b = b + fused_id.bias.data
+
+        fused_3x3.weight.data.copy_(w)
+        fused_3x3.bias.data.copy_(b)
+        self.conv = fused_3x3
+
+        del self.bn, self.conv_1x1, self.conv_h, self.conv_v, self.cd_weight, self.cd_bias_theta, self.cd_bn, self.id_bn
+
+
+class RepCDBottleneck(nn.Module):
+    """Enhanced dense bottleneck using two `RepCDConv` layers with zero inference parameter/GFLOPs overhead."""
+
+    def __init__(self, c1: int, c2: int, shortcut: bool = True, g: int = 1, e: float = 0.5):
+        """Initialize RepCDBottleneck module.
+
+        Args:
+            c1 (int): Input channels.
+            c2 (int): Output channels.
+            shortcut (bool): Whether to use shortcut connection when `c1 == c2`.
+            g (int): Groups for the second convolution.
+            e (float): Hidden channel expansion ratio.
+        """
+        super().__init__()
+        c_ = int(c2 * e)
+        self.cv1 = RepCDConv(c1, c_, 3, 1, g=1)
+        self.cv2 = RepCDConv(c_, c2, 3, 1, g=g)
+        self.add = shortcut and c1 == c2
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply multi-branch re-parameterizable dense bottleneck with optional shortcut."""
+        return x + self.cv2(self.cv1(x)) if self.add else self.cv2(self.cv1(x))
+
+    @torch.no_grad()
+    def load_from_bottleneck(self, src_bn: Bottleneck) -> int:
+        """Initialize auxiliary branches from the already-loaded primary 3x3 `cv1` and `cv2` kernels."""
+        if (
+            self.cv1.conv.weight.shape != src_bn.cv1.conv.weight.shape
+            or self.cv2.conv.weight.shape != src_bn.cv2.conv.weight.shape
+        ):
+            return 0
+        return self.cv1.init_aux_from_main() + self.cv2.init_aux_from_main()
+
+
+class RepCDC3k(C3):
+    """CSP sub-block stacking `RepCDBottleneck` modules."""
+
+    def __init__(self, c1: int, c2: int, n: int = 1, shortcut: bool = True, g: int = 1, e: float = 0.5):
+        """Initialize RepCDC3k module.
+
+        Args:
+            c1 (int): Input channels.
+            c2 (int): Output channels.
+            n (int): Number of `RepCDBottleneck` blocks.
+            shortcut (bool): Whether to use shortcut connections.
+            g (int): Groups for convolutions.
+            e (float): Hidden channel expansion ratio.
+        """
+        super().__init__(c1, c2, n, shortcut, g, e)
+        c_ = int(c2 * e)
+        self.m = nn.Sequential(*(RepCDBottleneck(c_, c_, shortcut=shortcut, g=g, e=1.0) for _ in range(n)))
+
+
+class C3k2_RepCD(C2f):
+    """`C3k2` enhanced with `RepCDBottleneck` and `RepCDC3k` that folds to exact `C3k2` cost at inference."""
+
+    def __init__(
+        self,
+        c1: int,
+        c2: int,
+        n: int = 1,
+        c3k: bool = False,
+        e: float = 0.5,
+        attn: bool = False,
+        g: int = 1,
+        shortcut: bool = True,
+    ):
+        """Initialize C3k2_RepCD module.
+
+        Args:
+            c1 (int): Input channels.
+            c2 (int): Output channels.
+            n (int): Number of inner blocks.
+            c3k (bool): Whether to use `RepCDC3k` blocks.
+            e (float): Hidden channel expansion ratio.
+            attn (bool): Whether to pair `RepCDBottleneck` with `PSABlock` attention.
+            g (int): Groups for convolutions.
+            shortcut (bool): Whether to use shortcut connections.
+        """
+        super().__init__(c1, c2, n, shortcut, g, e)
+        self.m = nn.ModuleList(
+            nn.Sequential(
+                RepCDBottleneck(self.c, self.c, shortcut=shortcut, g=g, e=0.5),
+                PSABlock(self.c, attn_ratio=0.5, num_heads=max(self.c // 64, 1)),
+            )
+            if attn
+            else RepCDC3k(self.c, self.c, 2, shortcut=shortcut, g=g)
+            if c3k
+            else RepCDBottleneck(self.c, self.c, shortcut=shortcut, g=g, e=0.5)
+            for _ in range(n)
+        )
+
+    @torch.no_grad()
+    def load_from_c3k2(self, src_c3k2: C3k2) -> int:
+        """Initialize auxiliary re-parameterized branches across all inner blocks after main 3x3 weight transfer."""
+        transferred = 0
+        for s_blk, d_blk in zip(src_c3k2.m, self.m):
+            if isinstance(s_blk, Bottleneck) and isinstance(d_blk, RepCDBottleneck):
+                transferred += d_blk.load_from_bottleneck(s_blk)
+            elif isinstance(s_blk, C3k) and isinstance(d_blk, RepCDC3k):
+                for sb, db in zip(s_blk.m, d_blk.m):
+                    if isinstance(sb, Bottleneck) and isinstance(db, RepCDBottleneck):
+                        transferred += db.load_from_bottleneck(sb)
+            elif isinstance(s_blk, nn.Sequential) and isinstance(d_blk, nn.Sequential):
+                if isinstance(s_blk[0], Bottleneck) and isinstance(d_blk[0], RepCDBottleneck):
                     transferred += d_blk[0].load_from_bottleneck(s_blk[0])
         return transferred
 

@@ -43,6 +43,7 @@ from ultralytics.nn.modules import (
     C3Ghost,
     C3k2,
     C3k2_ADLite,
+    C3k2_RepCD,
     C3k2_light,
     C3k_light,
     C3x,
@@ -70,6 +71,9 @@ from ultralytics.nn.modules import (
     Pose,
     Pose26,
     RepC3,
+    RepCDBottleneck,
+    RepCDC3k,
+    RepCDConv,
     RepConv,
     RepNCSPELAN4,
     RepVGGDW,
@@ -260,7 +264,7 @@ class BaseModel(torch.nn.Module):
         """
         # BN folds into a QAT conv exactly, its per-channel weight range scales along; merged branches and transposed
         # convs have no such rescale for their ranges, so they stay as trained
-        skip = (Conv2, ConvTranspose, RepConv, RepVGGDW, CDStripRepDW) if is_qat(self) else ()
+        skip = (Conv2, ConvTranspose, RepConv, RepVGGDW, CDStripRepDW, RepCDConv) if is_qat(self) else ()
         if not self.is_fused():
             for m in self.model.modules():
                 if isinstance(m, skip):
@@ -278,7 +282,7 @@ class BaseModel(torch.nn.Module):
                 if isinstance(m, RepConv):
                     m.fuse_convs()
                     m.forward = m.forward_fuse  # update forward
-                if isinstance(m, (RepVGGDW, CDStripRepDW)):
+                if isinstance(m, (RepVGGDW, CDStripRepDW, RepCDConv)):
                     m.fuse()
                     m.forward = m.forward_fuse
                 if isinstance(m, Detect):
@@ -292,7 +296,7 @@ class BaseModel(torch.nn.Module):
         return not any(
             (isinstance(m, (Conv, ConvTranspose)) and hasattr(m, "bn"))
             or (isinstance(m, (RepConv, RepVGGDW)) and hasattr(m, "conv1"))
-            or (isinstance(m, CDStripRepDW) and hasattr(m, "dw_lk"))
+            or (isinstance(m, (CDStripRepDW, RepCDConv)) and hasattr(m, "cd_bn"))
             or (isinstance(m, Detect) and m.cv2 is not None and getattr(m, "one2one_cv2", None) is not None)
             for m in self.modules()
         )
@@ -374,7 +378,7 @@ class BaseModel(torch.nn.Module):
         len_updated_csd = len(updated_csd) + cls_remapped
         if hasattr(model, "model") and hasattr(self, "model") and not (self.is_fused() or getattr(model, "is_fused", lambda: False)()):
             for s_m, d_m in zip(model.model, self.model):
-                if type(s_m) is C3k2 and isinstance(d_m, (C3k2_ADLite, C3k2_light)):
+                if type(s_m) is C3k2 and isinstance(d_m, (C3k2_ADLite, C3k2_light, C3k2_RepCD)):
                     len_updated_csd += d_m.load_from_c3k2(s_m)
             len_updated_csd = min(len_updated_csd, len(self.state_dict()))
         first_conv = "model.0.conv.weight"  # hard-coded to yolo models, mostly used to boost multi-channel training
@@ -2117,10 +2121,14 @@ def parse_model(d, ch, verbose=True):
             C3k2,
             C3k2_ADLite,
             C3k2_light,
+            C3k2_RepCD,
             ADLiteBottleneck,
             ADLiteC3k,
             DWBottleneck,
             C3k_light,
+            RepCDBottleneck,
+            RepCDC3k,
+            RepCDConv,
             RepNCSPELAN4,
             ELAN1,
             ADown,
@@ -2149,8 +2157,10 @@ def parse_model(d, ch, verbose=True):
             C3k2,
             C3k2_ADLite,
             C3k2_light,
+            C3k2_RepCD,
             ADLiteC3k,
             C3k_light,
+            RepCDC3k,
             C2fAttn,
             C3,
             C3TR,
@@ -2196,7 +2206,7 @@ def parse_model(d, ch, verbose=True):
             if m in repeat_modules:
                 args.insert(2, n)  # number of repeats
                 n = 1
-            if m in {C3k2, C3k2_ADLite, C3k2_light}:  # for M/L/X sizes
+            if m in {C3k2, C3k2_ADLite, C3k2_light, C3k2_RepCD}:  # for M/L/X sizes
                 legacy = False
                 if scale in {"m", "l", "x"}:
                     args[3:4] = [True]  # slice assignment also supplies c3k when the YAML omits it
