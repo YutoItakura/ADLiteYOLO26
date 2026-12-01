@@ -2,7 +2,7 @@
 
 # ADLite-YOLO26 (Stage-Selective v1 Hybrid) optimized for high-resolution (imgsz=1600) plant leaf disease detection
 # - Backbone P2/P3: retain standard C3k2 to preserve 100% COCO cross-camera/HDR invariance and low Background FP
-# - P4/P5 & Neck: C3k2_ADLite with ECA-free v1 ADLiteBottleneck (partial r=0.5 9x9 CDStripRepDW || identity -> 1x1 PW)
+# - P4/P5 & Neck: C3k2_ADLite with split/concat-free ADLiteBottleneck (9x9 CDStripRepDW -> 1x1 PW)
 
 # Parameters
 nc: 3 # number of classes (White-spot, Brown-spot, Yellow-leaf)
