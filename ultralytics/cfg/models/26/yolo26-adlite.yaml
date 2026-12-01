@@ -8,6 +8,7 @@
 nc: 3 # number of classes (White-spot, Brown-spot, Yellow-leaf)
 end2end: True # NMS-free end-to-end detection head
 reg_max: 1 # Direct continuous regression (DFL-free)
+imbalance_loss: True # Seesaw + positive class-balanced loss calibrated automatically from training label counts
 scales: # model compound scaling constants, e.g. 'model=yolo26n-adlite.yaml'
   # [depth, width, max_channels]
   n: [0.50, 0.25, 1024]

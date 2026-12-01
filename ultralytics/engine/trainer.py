@@ -461,6 +461,9 @@ class BaseTrainer:
         self.validator = self.get_validator()
         self.set_class_weights()  # compute class weights after dataloader is ready
         self.ema = ModelEMA(self.model)  # after set_class_weights, so the copy carries them at any nesting depth
+        ema_target = getattr(self.ema.ema, "student_model", self.ema.ema)
+        if hasattr(ema_target, "class_counts"):
+            ema_target.class_counts = None  # keep val loss comparable and avoid serializing train-only counts
         if RANK in {-1, 0}:
             metric_keys = self.validator.metrics.keys + self.label_loss_items(prefix="val")
             self.metrics = dict(zip(metric_keys, [0] * len(metric_keys)))
@@ -1014,16 +1017,17 @@ class BaseTrainer:
         Final weights are normalized so their mean equals 1.0.
         """
         assert 0 <= self.args.cls_pw <= 1.0, "cls_pw must be in the range [0, 1]"
-        if self.args.cls_pw == 0.0:
-            return
         class_counts = self.get_class_counts()
         if not class_counts.any():  # nothing counted (e.g. missing/unreadable masks); keep default weights
             return
-        weights = self.compute_class_weights(class_counts)
-        weights = weights / weights.mean()  # normalize so mean equals 1.0
         model = unwrap_model(self.model)
         if hasattr(model, "student_model"):
             model = model.student_model  # distillation: the student model builds the loss criterion
+        model.class_counts = torch.from_numpy(class_counts).to(self.device)
+        if self.args.cls_pw == 0.0:
+            return
+        weights = self.compute_class_weights(class_counts)
+        weights = weights / weights.mean()  # normalize so mean equals 1.0
         model.class_weights = torch.from_numpy(weights).to(self.device)
         LOGGER.info(f"Class weights: {model.class_weights.cpu().numpy().round(3)}")
 

@@ -10,6 +10,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from ultralytics.utils import LOGGER
 from ultralytics.utils.metrics import CITYSCAPES_WEIGHT, OKS_SIGMA, RLE_WEIGHT
 from ultralytics.utils.ops import crop_mask, xywh2xyxy, xyxy2xywh
 from ultralytics.utils.tal import (
@@ -465,6 +466,9 @@ class v8DetectionLoss:
         bce_loss = self.bce(pred_scores, target_scores.to(dtype))  # (bs, num_anchors, nc)
         if self.class_weights is not None:
             bce_loss *= self.class_weights
+        bce_loss, box_scores, box_scores_sum = self._reweight_foreground(
+            bce_loss, pred_scores, target_scores, target_scores_sum, gt_labels, fg_mask, target_gt_idx
+        )
         loss[1] = bce_loss.sum() / target_scores_sum  # BCE
 
         # Bbox loss: zero on an empty foreground, and pred_distri stays in the graph either way
@@ -473,8 +477,8 @@ class v8DetectionLoss:
             pred_bboxes,
             anchor_points,
             target_bboxes / stride_tensor,
-            target_scores,
-            target_scores_sum,
+            box_scores,
+            box_scores_sum,
             fg_mask,
             imgsz,
             stride_tensor,
@@ -488,6 +492,12 @@ class v8DetectionLoss:
             loss,
             dict(zip(self.loss_names, loss.detach())),
         )  # loss(box, cls, dfl)
+
+    def _reweight_foreground(
+        self, bce_loss, pred_scores, target_scores, target_scores_sum, gt_labels, fg_mask, target_gt_idx
+    ):
+        """Optionally reweight foreground classification and box targets in subclasses."""
+        return bce_loss, target_scores, target_scores_sum
 
     def parse_output(
         self, preds: dict[str, torch.Tensor] | tuple[torch.Tensor, dict[str, torch.Tensor]]
@@ -510,6 +520,54 @@ class v8DetectionLoss:
         batch_size = preds["boxes"].shape[0]
         loss, loss_detach = self.get_assigned_targets_and_loss(preds, batch)[1:]
         return loss * batch_size, loss_detach
+
+
+class SeesawVarifocalDetectionLoss(v8DetectionLoss):
+    """Imbalance-aware detection loss combining Seesaw inter-class calibration and positive class-balanced focusing."""
+
+    def __init__(self, model: torch.nn.Module, tal_topk: int = 10, tal_topk2: int | None = None):
+        """Initialize Seesaw mitigation matrix and positive/box inverse-frequency weights from `model.class_counts`."""
+        super().__init__(model, tal_topk, tal_topk2)
+        counts = getattr(model, "class_counts", None)
+        if counts is not None and counts.numel() == self.nc and (counts > 0).any():
+            cnt = counts.detach().float().to(self.device).clamp(min=1.0)
+            pos_w = (1.0 / cnt).pow(0.5)
+            self.pos_weights = (pos_w / pos_w.mean()).clamp(0.65, 1.85)
+            box_w = (1.0 / cnt).pow(0.25)
+            self.box_weights = (box_w / box_w.mean()).clamp(0.80, 1.40)
+            ratio = cnt.unsqueeze(0) / cnt.unsqueeze(1)  # ratio[c_true, c_neg] = cnt[c_neg] / cnt[c_true]
+            self.seesaw_mitigation = torch.where(
+                ratio < 1.0, ratio.pow(0.8).clamp(min=0.25), ratio.pow(0.15).clamp(max=1.35)
+            )
+            if tal_topk == 10:
+                w_str = [round(float(x), 3) for x in self.pos_weights]
+                LOGGER.info(f"Seesaw Imbalance Loss enabled: counts={cnt.int().tolist()}, pos_weights={w_str}")
+        else:
+            self.pos_weights = None
+            self.box_weights = None
+            self.seesaw_mitigation = None
+
+    def _reweight_foreground(
+        self, bce_loss, pred_scores, target_scores, target_scores_sum, gt_labels, fg_mask, target_gt_idx
+    ):
+        """Reweight foreground cls and box losses while keeping pure-background anchors strictly at weight 1.0."""
+        if self.pos_weights is None or not fg_mask.any():
+            return bce_loss, target_scores, target_scores_sum
+        with torch.no_grad():
+            fg_gt_cls = gt_labels.squeeze(-1).gather(1, target_gt_idx)[fg_mask].long().clamp(0, self.nc - 1)
+            fg_targets = target_scores[fg_mask].float()
+            fg_probs = pred_scores[fg_mask].detach().float().sigmoid()
+            mitig = self.seesaw_mitigation[fg_gt_cls]
+            true_prob = fg_probs.gather(1, fg_gt_cls.unsqueeze(1)).clamp(min=1e-2)
+            comp = 1.0 + ((fg_probs / true_prob) - 1.0).clamp(min=0.0).sqrt().clamp(max=1.5)
+            pos_w = self.pos_weights.unsqueeze(0) * (1.0 + 0.5 * (fg_targets - fg_probs).clamp(min=0.0))
+            fg_cls_w = torch.where(fg_targets > 0.0, pos_w, mitig * comp).to(bce_loss.dtype)
+            fg_box_w = self.box_weights[fg_gt_cls].to(target_scores.dtype).unsqueeze(-1)
+        bce_loss = bce_loss.clone()
+        bce_loss[fg_mask] = bce_loss[fg_mask] * fg_cls_w
+        box_scores = target_scores.clone()
+        box_scores[fg_mask] = box_scores[fg_mask] * fg_box_w
+        return bce_loss, box_scores, box_scores.sum().clamp_(min=1)
 
 
 class v8SegmentationLoss(v8DetectionLoss):

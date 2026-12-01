@@ -111,6 +111,7 @@ from ultralytics.utils.loss import (
     DepthLoss26,
     E2ELoss,
     PoseLoss26,
+    SeesawVarifocalDetectionLoss,
     SegmentLoss26,
     SemanticSegmentationLoss,
     v8ClassificationLoss,
@@ -672,7 +673,17 @@ class DetectionModel(BaseModel):
 
     def init_criterion(self):
         """Initialize the loss criterion for the DetectionModel."""
-        return E2ELoss(self) if getattr(self.model[-1], "one2one_cv2", None) is not None else v8DetectionLoss(self)
+        use_imbalance = self.yaml.get("imbalance_loss", "adlite" in str(self.yaml.get("yaml_file", "")).lower())
+        loss_cls = (
+            SeesawVarifocalDetectionLoss
+            if use_imbalance and getattr(self, "class_counts", None) is not None
+            else v8DetectionLoss
+        )
+        return (
+            E2ELoss(self, loss_fn=loss_cls)
+            if getattr(self.model[-1], "one2one_cv2", None) is not None
+            else loss_cls(self)
+        )
 
 
 class OBBModel(DetectionModel):
