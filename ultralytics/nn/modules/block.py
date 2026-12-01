@@ -2328,7 +2328,7 @@ class ADLiteBottleneck(nn.Module):
 
 
 class ADLiteC3k(C3):
-    """CSP sub-block stacking `ADLiteBottleneck` modules with large re-parameterizable kernels (`k=9`)."""
+    """CSP sub-block stacking `ADLiteBottleneck` modules with re-parameterizable `5x5` kernels (`k=5`)."""
 
     def __init__(
         self,
@@ -2338,7 +2338,7 @@ class ADLiteC3k(C3):
         shortcut: bool = True,
         g: int = 1,
         e: float = 0.5,
-        k: int = 9,
+        k: int = 5,
     ):
         """Initialize ADLiteC3k module.
 
@@ -2370,7 +2370,7 @@ class C3k2_ADLite(C2f):
         g: int = 1,
         shortcut: bool = True,
         k_s: int = 5,
-        k_d: int = 9,
+        k_d: int = 5,
     ):
         """Initialize C3k2_ADLite module.
 
