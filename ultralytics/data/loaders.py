@@ -375,7 +375,14 @@ class LoadImagesAndVideos:
         - A *.txt or *.csv source list is read as UTF-8. Re-save a list written in a legacy encoding as UTF-8.
     """
 
-    def __init__(self, path: str | Path | list | tuple, batch: int = 1, vid_stride: int = 1, channels: int = 3):
+    def __init__(
+        self,
+        path: str | Path | list | tuple,
+        batch: int = 1,
+        vid_stride: int = 1,
+        channels: int = 3,
+        max_size: int | None = None,
+    ):
         """Initialize dataloader for images and videos, supporting various input formats.
 
         Args:
@@ -384,6 +391,7 @@ class LoadImagesAndVideos:
             batch (int): Batch size for processing.
             vid_stride (int): Video frame-rate stride.
             channels (int): Number of image channels (1 for grayscale, 3 for color).
+            max_size (int, optional): Target maximum spatial size for JPEG DCT reduced decoding.
         """
         source_path = path
         parent = None
@@ -428,6 +436,8 @@ class LoadImagesAndVideos:
         self.vid_stride = vid_stride  # video frame-rate stride
         self.bs = batch
         self.cv2_flag = {1: cv2.IMREAD_GRAYSCALE, 3: cv2.IMREAD_COLOR}.get(channels, cv2.IMREAD_UNCHANGED)
+        self.max_size = max_size
+        self.orig_shapes: dict[str, tuple[int, int]] = {}
         if any(videos):
             self._new_video(videos[0])  # new video
         else:
@@ -486,16 +496,27 @@ class LoadImagesAndVideos:
                     image_paths = self.files[self.count : self.count + n]
                     # Keep fallback formats serial: their lazy PIL plugin registration is not thread-safe.
                     if not any(Path(x).suffix.lower() in PIL_FALLBACK_SUFFIXES for x in image_paths):
+                        read_fn = partial(
+                            imread, flags=self.cv2_flag, max_size=self.max_size, return_orig_shape=bool(self.max_size)
+                        )
                         with ThreadPool(min(n, NUM_THREADS)) as pool:
-                            decoded = pool.map(partial(imread, flags=self.cv2_flag), image_paths)
-                        for i, (image_path, im0) in enumerate(zip(image_paths, decoded)):
+                            decoded = pool.map(read_fn, image_paths)
+                        for i, (image_path, item) in enumerate(zip(image_paths, decoded)):
+                            im0, orig_hw = item if self.max_size else (item, None)
+                            if orig_hw is not None:
+                                self.orig_shapes[image_path] = orig_hw
                             self._append_image(paths, imgs, info, image_path, im0, self.count + i + 1)
                         self.count += n  # move to the next batch of files
                         if self.count >= self.ni and imgs:  # flush images before starting videos
                             break
                         continue
 
-                im0 = imread(path, flags=self.cv2_flag)  # BGR
+                if self.max_size:
+                    im0, orig_hw = imread(path, flags=self.cv2_flag, max_size=self.max_size, return_orig_shape=True)
+                    if orig_hw is not None:
+                        self.orig_shapes[path] = orig_hw
+                else:
+                    im0 = imread(path, flags=self.cv2_flag)  # BGR
                 self._append_image(paths, imgs, info, path, im0, self.count + 1)
                 self.count += 1  # move to the next file
                 if self.count >= self.ni and imgs:  # end of image list, flush only a non-empty batch

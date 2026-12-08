@@ -127,5 +127,6 @@ class DetectionPredictor(BasePredictor):
         Returns:
             (Results): Results object containing the original image, image path, class names, and scaled bounding boxes.
         """
-        pred[:, :4] = ops.scale_boxes(img.shape[2:], pred[:, :4], orig_img.shape)
-        return Results(orig_img, path=img_path, names=self.model.names, boxes=pred[:, :6])
+        orig_shape = getattr(self.dataset, "orig_shapes", {}).get(img_path, orig_img.shape[:2])
+        pred[:, :4] = ops.scale_boxes(img.shape[2:], pred[:, :4], orig_shape)
+        return Results(orig_img, path=img_path, names=self.model.names, boxes=pred[:, :6], orig_shape=orig_shape)

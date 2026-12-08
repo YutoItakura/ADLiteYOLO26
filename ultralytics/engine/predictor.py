@@ -198,13 +198,26 @@ class BasePredictor:
         """
         if not isinstance(im, torch.Tensor):
             im = self.pre_transform(im)
+            dtype = torch.float16 if self.model.fp16 else torch.float32
+            if self.device.type == "cpu" and im[0].ndim == 3:
+                h, w, c = im[0].shape
+                out = torch.empty((len(im), c, h, w), dtype=dtype)
+                for i, arr in enumerate(im):
+                    t = torch.from_numpy(arr if arr.flags.c_contiguous else np.ascontiguousarray(arr))
+                    if c == 3:
+                        out[i, 0].copy_(t[:, :, 2])
+                        out[i, 1].copy_(t[:, :, 1])
+                        out[i, 2].copy_(t[:, :, 0])
+                    else:
+                        out[i].copy_(t.permute(2, 0, 1))
+                return out.mul_(1.0 / 255.0)
             # For a single image, add a batch dimension without the copy required by np.stack().
             im = torch.from_numpy(im[0]).unsqueeze(0) if len(im) == 1 else torch.from_numpy(np.stack(im))
-            im = im.to(self.device)  # transfer as uint8, then reorder on device
+            im = im.to(self.device, non_blocking=self.device.type == "cuda")  # transfer uint8, reorder on device
             im = im.permute(0, 3, 1, 2).contiguous()  # BHWC to BCHW, (n, 3, h, w), dense first for a faster flip
             if im.shape[1] == 3:
                 im = im.flip(1)  # BGR to RGB
-            im = (im.half() if self.model.fp16 else im.float()).div_(255)  # uint8 to fp16/32, 0 - 255 to 0.0 - 1.0
+            im = im.to(dtype).mul_(1.0 / 255.0)  # uint8 to fp16/32, 0 - 255 to 0.0 - 1.0
         else:
             im = im.to(self.device, torch.float16 if self.model.fp16 else torch.float32)  # already 0-1, MPS no fp64
         return im
@@ -302,12 +315,16 @@ class BasePredictor:
         if hasattr(self.model, "imgsz") and not getattr(self.model, "dynamic", False):
             self.args.imgsz = self.model.imgsz  # every run reuses imgsz from export metadata, not just the first
         self.imgsz = check_imgsz(self.args.imgsz, stride=stride or self.model.stride, min_dim=2)  # check image size
+        use_reduced = self.args.task == "detect" and not (
+            self.args.save or self.args.show or self.args.save_crop or self.args.tile or self.scale_fill
+        )
         self.dataset = load_inference_source(
             source=source,
             batch=self.args.batch,
             vid_stride=self.args.vid_stride,
             buffer=self.args.stream_buffer,
             channels=getattr(self.model, "channels", 3),
+            max_size=max(self.imgsz) if use_reduced else None,
         )
         self.source_type = self.dataset.source_type
         if (

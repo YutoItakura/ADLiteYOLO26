@@ -263,6 +263,7 @@ class Results(SimpleClass, DataExportMixin):
         speed: dict[str, float] | None = None,
         semantic_mask: torch.Tensor | None = None,
         depth: torch.Tensor | None = None,
+        orig_shape: tuple[int, int] | None = None,
     ) -> None:
         """Initialize the Results class for storing and manipulating inference results.
 
@@ -279,6 +280,7 @@ class Results(SimpleClass, DataExportMixin):
             speed (dict | None): A dictionary containing preprocess, inference, and postprocess speeds (ms/image).
             semantic_mask (torch.Tensor | None): A 2D tensor of class IDs for semantic segmentation results.
             depth (torch.Tensor | None): A 2D float tensor of per-pixel depth values (H, W).
+            orig_shape (tuple[int, int] | None): True upright `(H, W)` when `orig_img` was DCT-decoded at reduced scale.
 
         Notes:
             For the default pose model, keypoint indices for human body pose estimation are:
@@ -287,8 +289,8 @@ class Results(SimpleClass, DataExportMixin):
             9: Left Wrist, 10: Right Wrist, 11: Left Hip, 12: Right Hip
             13: Left Knee, 14: Right Knee, 15: Left Ankle, 16: Right Ankle
         """
-        self.orig_img = orig_img
-        self.orig_shape = orig_img.shape[:2]
+        self._orig_img = orig_img
+        self.orig_shape = orig_shape or orig_img.shape[:2]
         self.boxes = Boxes(boxes, self.orig_shape) if boxes is not None else None  # native size boxes
         self.masks = Masks(masks, self.orig_shape) if masks is not None else None  # native size or imgsz masks
         self.probs = Probs(probs) if probs is not None else None
@@ -512,6 +514,26 @@ class Results(SimpleClass, DataExportMixin):
         """
         return self._apply("to", *args, **kwargs)
 
+    @property
+    def orig_img(self) -> np.ndarray:
+        """Return full-resolution original image, lazily decoding from `self.path` if a DCT-reduced image is held."""
+        if (
+            isinstance(self._orig_img, np.ndarray)
+            and self._orig_img.shape[:2] != self.orig_shape
+            and self.path
+            and Path(self.path).is_file()
+        ):
+            from ultralytics.utils.patches import imread
+
+            full = imread(self.path)
+            if full is not None and full.shape[:2] == self.orig_shape:
+                self._orig_img = full
+        return self._orig_img
+
+    @orig_img.setter
+    def orig_img(self, value: np.ndarray) -> None:
+        self._orig_img = value
+
     def new(self):
         """Create a new Results object with the same image, path, names, speed, and save directory attributes.
 
@@ -522,7 +544,9 @@ class Results(SimpleClass, DataExportMixin):
             >>> results = model("path/to/image.jpg")
             >>> new_result = results[0].new()
         """
-        result = Results(orig_img=self.orig_img, path=self.path, names=self.names, speed=self.speed)
+        result = Results(
+            orig_img=self._orig_img, path=self.path, names=self.names, speed=self.speed, orig_shape=self.orig_shape
+        )
         result.save_dir, result.colors = self.save_dir, self.colors
         return result
 

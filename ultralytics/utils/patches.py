@@ -20,15 +20,58 @@ _imshow = cv2.imshow  # copy to avoid recursion errors
 PIL_FALLBACK_SUFFIXES = (".avif", ".heic", ".heif")  # formats needing the lazy-PIL decode fallback
 
 
-def imread(filename: str | Path, flags: int = cv2.IMREAD_COLOR) -> np.ndarray | None:
-    """Read an image from a file with multilanguage filename support.
+_JPEG_SOF_MARKERS = frozenset({0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF})
+
+
+def _jpeg_shape(data: memoryview) -> tuple[int, int] | None:
+    """Return raw stored `(height, width)` from a JPEG SOF header without decoding pixels, or None if unavailable."""
+    n = len(data)
+    if n < 12 or data[0] != 0xFF or data[1] != 0xD8:
+        return None
+    i = 2
+    while i + 8 < n:
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        while i < n and data[i] == 0xFF:
+            i += 1
+        if i >= n:
+            return None
+        m = data[i]
+        if m in {0xD9, 0xDA}:  # EOI or SOS (SOF always precedes SOS)
+            return None
+        if m == 0x01 or 0xD0 <= m <= 0xD8:  # standalone marker without length payload
+            i += 1
+            continue
+        if i + 2 >= n:
+            return None
+        seg_len = (data[i + 1] << 8) | data[i + 2]
+        if seg_len < 2:
+            return None
+        if m in _JPEG_SOF_MARKERS and i + 7 < n:
+            h = (data[i + 4] << 8) | data[i + 5]
+            w = (data[i + 6] << 8) | data[i + 7]
+            return (h, w) if h > 0 and w > 0 else None
+        i += 1 + seg_len
+    return None
+
+
+def imread(
+    filename: str | Path,
+    flags: int = cv2.IMREAD_COLOR,
+    max_size: int | None = None,
+    return_orig_shape: bool = False,
+) -> np.ndarray | None | tuple[np.ndarray | None, tuple[int, int] | None]:
+    """Read an image from a file with multilanguage filename support and optional JPEG DCT reduced decoding.
 
     Args:
         filename (str | Path): Path to the file to read.
         flags (int, optional): Flag that can take values of cv2.IMREAD_*. Controls how the image is read.
+        max_size (int, optional): Target maximum spatial size; enables 1/2, 1/4, or 1/8 DCT decoding for large JPEGs.
+        return_orig_shape (bool, optional): Whether to also return the true upright `(height, width)` before reduction.
 
     Returns:
-        (np.ndarray | None): The read image array, or None if reading fails.
+        (np.ndarray | None | tuple): The read image array (or None), paired with `orig_shape` if `return_orig_shape`.
 
     Examples:
         >>> img = imread("path/to/image.jpg")
@@ -47,10 +90,11 @@ def imread(filename: str | Path, flags: int = cv2.IMREAD_COLOR) -> np.ndarray | 
     try:
         file_bytes = np.fromfile(filename, np.uint8)
     except (FileNotFoundError, OSError):
-        return None
+        return (None, None) if return_orig_shape else None
     if not file_bytes.size:  # empty file, cv2 decoders assert on an empty buffer
-        return None
+        return (None, None) if return_orig_shape else None
     im = None
+    orig_shape = None
     if flags != cv2.IMREAD_GRAYSCALE and filename.lower().endswith((".tiff", ".tif")):
         success, frames = cv2.imdecodemulti(file_bytes, cv2.IMREAD_UNCHANGED)
         stack = flags == cv2.IMREAD_UNCHANGED and len(frames) > 1 and all(f.shape == frames[0].shape for f in frames)
@@ -59,6 +103,35 @@ def imread(filename: str | Path, flags: int = cv2.IMREAD_COLOR) -> np.ndarray | 
             im = im if flags == cv2.IMREAD_UNCHANGED else im[..., :3]  # BGR, alpha dropped
     if im is None and filename.lower().endswith(PIL_FALLBACK_SUFFIXES):
         im = _imread_pil(filename, flags)  # EXIF-aware
+    if im is None and max_size and max_size > 0 and flags == cv2.IMREAD_COLOR:
+        view = memoryview(file_bytes)
+        if raw_hw := _jpeg_shape(view):
+            ratio = max(raw_hw) / max_size
+            dec_flag, scale = (
+                (cv2.IMREAD_REDUCED_COLOR_8, 8)
+                if ratio >= 8
+                else (cv2.IMREAD_REDUCED_COLOR_4, 4)
+                if ratio >= 4
+                else (cv2.IMREAD_REDUCED_COLOR_2, 2)
+                if ratio >= 2
+                else (flags, 1)
+            )
+            if scale > 1:
+                im = cv2.imdecode(file_bytes, dec_flag)
+                if im is not None:
+                    h0, w0 = raw_hw
+                    hr, wr = im.shape[:2]
+                    if h0 == w0:
+                        orig_shape = (h0, w0)
+                    elif hr != wr:
+                        orig_shape = (min(h0, w0), max(h0, w0)) if hr < wr else (max(h0, w0), min(h0, w0))
+                    else:
+                        try:
+                            with _image_open(BytesIO(view)) as pil_im:
+                                rot = pil_im.getexif().get(274, 1) in {5, 6, 7, 8}
+                        except Exception:
+                            rot = False
+                        orig_shape = (w0, h0) if rot else (h0, w0)
     if im is None:
         # cv2 leaves an image as stored with IMREAD_UNCHANGED, and a WebP with any flag before 5.0
         stored = flags == cv2.IMREAD_UNCHANGED or bytes(file_bytes[8:12]) == b"WEBP"
@@ -67,7 +140,10 @@ def imread(filename: str | Path, flags: int = cv2.IMREAD_COLOR) -> np.ndarray | 
             im = _exif_transpose(im, memoryview(file_bytes))
     if im is not None and im.dtype == np.uint16 and (flags == cv2.IMREAD_UNCHANGED or not flags & cv2.IMREAD_ANYDEPTH):
         im = (im >> 8).astype(np.uint8)
-    return im[..., None] if im is not None and im.ndim == 2 else im  # Always ensure 3 dimensions
+    out = im[..., None] if im is not None and im.ndim == 2 else im  # Always ensure 3 dimensions
+    if return_orig_shape:
+        return out, (orig_shape or (out.shape[:2] if out is not None else None))
+    return out
 
 
 # PIL patches ---------------------------------------------------------------------------------------------------------
