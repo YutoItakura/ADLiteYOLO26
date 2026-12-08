@@ -198,6 +198,13 @@ class BasePredictor:
         """
         if not isinstance(im, torch.Tensor):
             im = self.pre_transform(im)
+            if not getattr(self.args, "fast_preprocess", True):
+                im = torch.from_numpy(im[0]).unsqueeze(0) if len(im) == 1 else torch.from_numpy(np.stack(im))
+                im = im.to(self.device)  # transfer as uint8, then reorder on device
+                im = im.permute(0, 3, 1, 2).contiguous()  # BHWC to BCHW, (n, 3, h, w), dense first for a faster flip
+                if im.shape[1] == 3:
+                    im = im.flip(1)  # BGR to RGB
+                return (im.half() if self.model.fp16 else im.float()).div_(255)  # uint8 to fp16/32, 0-255 to 0.0-1.0
             dtype = torch.float16 if self.model.fp16 else torch.float32
             if self.device.type == "cpu" and im[0].ndim == 3:
                 h, w, c = im[0].shape
@@ -315,8 +322,10 @@ class BasePredictor:
         if hasattr(self.model, "imgsz") and not getattr(self.model, "dynamic", False):
             self.args.imgsz = self.model.imgsz  # every run reuses imgsz from export metadata, not just the first
         self.imgsz = check_imgsz(self.args.imgsz, stride=stride or self.model.stride, min_dim=2)  # check image size
-        use_reduced = self.args.task == "detect" and not (
-            self.args.save or self.args.show or self.args.save_crop or self.args.tile or self.scale_fill
+        use_reduced = (
+            getattr(self.args, "fast_preprocess", True)
+            and self.args.task == "detect"
+            and not (self.args.save or self.args.show or self.args.save_crop or self.args.tile or self.scale_fill)
         )
         self.dataset = load_inference_source(
             source=source,

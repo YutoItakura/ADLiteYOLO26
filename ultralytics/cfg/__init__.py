@@ -303,6 +303,7 @@ CFG_BOOL_KEYS = frozenset(
         "augment",
         "agnostic_nms",
         "retina_masks",
+        "fast_preprocess",
         "stream_buffer",
         "show_boxes",
         "optimize",
