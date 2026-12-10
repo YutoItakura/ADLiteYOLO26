@@ -1611,26 +1611,45 @@ class SRAAttention(Attention):
         self.sr_ratio = sr_ratio
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Compute 1-stage Softmax(Q @ K_s^T / sqrt(d)) @ V_s + local 3x3 DW PE(V_full)."""
+        """Compute 1-stage FlashAttention-accelerated Softmax(Q @ K_s^T / sqrt(d)) @ V_s + local 3x3 DW PE(V_full)."""
         B, C, H, W = x.shape
         N = H * W
         BH = B * self.num_heads
         qkv = self.qkv(x).view(B, self.num_heads, self.key_dim * 2 + self.head_dim, H, W)
         q_sp, k_sp, v_sp = qkv.split([self.key_dim, self.key_dim, self.head_dim], dim=2)
 
-        q = q_sp.reshape(BH, self.key_dim, N)
         v_full = v_sp.reshape(B, C, H, W)
         kh, kw = max(H // self.sr_ratio, 1), max(W // self.sr_ratio, 1)
         if kh == H and kw == W:
-            k = k_sp.reshape(BH, self.key_dim, N)
-            v = v_sp.reshape(BH, self.head_dim, N)
+            k_flat = k_sp.reshape(B, self.num_heads, self.key_dim, N)
+            v_flat = v_sp.reshape(B, self.num_heads, self.head_dim, N)
         else:
-            k = F.adaptive_avg_pool2d(k_sp.reshape(BH, self.key_dim, H, W), (kh, kw)).flatten(2)
-            v = F.adaptive_avg_pool2d(v_sp.reshape(BH, self.head_dim, H, W), (kh, kw)).flatten(2)
+            k_flat = F.adaptive_avg_pool2d(k_sp.reshape(BH, self.key_dim, H, W), (kh, kw)).view(
+                B, self.num_heads, self.key_dim, -1
+            )
+            v_flat = F.adaptive_avg_pool2d(v_sp.reshape(BH, self.head_dim, H, W), (kh, kw)).view(
+                B, self.num_heads, self.head_dim, -1
+            )
 
-        attn = (q.transpose(-2, -1) @ (k * self.scale)).softmax(dim=-1)  # (BH, N, M)
-        y = (v @ attn.transpose(-2, -1)).reshape(B, C, H, W) + self.pe(v_full)
-        return self.proj(y)
+        if hasattr(F, "scaled_dot_product_attention") and not torch.onnx.is_in_onnx_export():
+            q = q_sp.flatten(3).transpose(-2, -1)  # (B, heads, N, key_dim)
+            k = k_flat.transpose(-2, -1)  # (B, heads, M, key_dim)
+            v = v_flat.transpose(-2, -1).contiguous()  # (B, heads, M, head_dim)
+            if self.key_dim < self.head_dim:
+                pad = self.head_dim - self.key_dim
+                q = F.pad(q, (0, pad))  # zero-pad to head_dim so FlashAttention kernel triggers with exact Q@K^T
+                k = F.pad(k, (0, pad))
+            else:
+                q, k = q.contiguous(), k.contiguous()
+            y = F.scaled_dot_product_attention(q, k, v, scale=self.scale).transpose(-2, -1).reshape(B, C, H, W)
+        else:
+            q = q_sp.reshape(BH, self.key_dim, N)
+            k = k_flat.reshape(BH, self.key_dim, -1)
+            v = v_flat.reshape(BH, self.head_dim, -1)
+            attn = (q.transpose(-2, -1) @ (k * self.scale)).softmax(dim=-1)
+            y = (v @ attn.transpose(-2, -1)).reshape(B, C, H, W)
+
+        return self.proj(y + self.pe(v_full))
 
 
 class SRAPSABlock(PSABlock):
