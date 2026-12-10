@@ -19,6 +19,7 @@ __all__ = (
     "C2",
     "C2AgentPSA",
     "C2PSA",
+    "C2SRAPSA",
     "C3",
     "C3TR",
     "CIB",
@@ -72,6 +73,8 @@ __all__ = (
     "RepVGGDW",
     "ResNetLayer",
     "SCDown",
+    "SRAAttention",
+    "SRAPSABlock",
     "TorchVision",
 )
 
@@ -1122,7 +1125,7 @@ class C3k2(C2f):
             shortcut (bool): Whether to use shortcut connections.
         """
         super().__init__(c1, c2, n, shortcut, g, e)
-        attn_cls = CAAgentPSABlock if attn == "agent" else PSABlock
+        attn_cls = CAAgentPSABlock if attn == "agent" else SRAPSABlock if attn == "sra" else PSABlock
         self.m = nn.ModuleList(
             nn.Sequential(
                 Bottleneck(self.c, self.c, shortcut, g),
@@ -1587,6 +1590,69 @@ class C2AgentPSA(C2PSA):
         self.m = nn.Sequential(
             *(
                 CAAgentPSABlock(self.c, attn_ratio=0.5, num_heads=max(self.c // 64, 1), agent_grid=agent_grid)
+                for _ in range(n)
+            )
+        )
+
+
+class SRAAttention(Attention):
+    """Single-stage Spatial-Reduction Attention pooling K and V by `sr_ratio` while keeping full-res Q and PE."""
+
+    def __init__(self, dim: int, num_heads: int = 8, attn_ratio: float = 0.5, sr_ratio: int = 2):
+        """Initialize SRAAttention with identical parameter layout to `Attention` for 100% weight transfer.
+
+        Args:
+            dim (int): Input and output channel dimension.
+            num_heads (int): Number of attention heads.
+            attn_ratio (float): Ratio of key dimension to head dimension.
+            sr_ratio (int): Spatial downsampling factor applied to Key and Value maps (>= 1).
+        """
+        super().__init__(dim, num_heads=num_heads, attn_ratio=attn_ratio)
+        self.sr_ratio = sr_ratio
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Compute 1-stage Softmax(Q @ K_s^T / sqrt(d)) @ V_s + local 3x3 DW PE(V_full)."""
+        B, C, H, W = x.shape
+        N = H * W
+        BH = B * self.num_heads
+        qkv = self.qkv(x).view(B, self.num_heads, self.key_dim * 2 + self.head_dim, H, W)
+        q_sp, k_sp, v_sp = qkv.split([self.key_dim, self.key_dim, self.head_dim], dim=2)
+
+        q = q_sp.reshape(BH, self.key_dim, N)
+        v_full = v_sp.reshape(B, C, H, W)
+        kh, kw = max(H // self.sr_ratio, 1), max(W // self.sr_ratio, 1)
+        if kh == H and kw == W:
+            k = k_sp.reshape(BH, self.key_dim, N)
+            v = v_sp.reshape(BH, self.head_dim, N)
+        else:
+            k = F.adaptive_avg_pool2d(k_sp.reshape(BH, self.key_dim, H, W), (kh, kw)).flatten(2)
+            v = F.adaptive_avg_pool2d(v_sp.reshape(BH, self.head_dim, H, W), (kh, kw)).flatten(2)
+
+        attn = (q.transpose(-2, -1) @ (k * self.scale)).softmax(dim=-1)  # (BH, N, M)
+        y = (v @ attn.transpose(-2, -1)).reshape(B, C, H, W) + self.pe(v_full)
+        return self.proj(y)
+
+
+class SRAPSABlock(PSABlock):
+    """PSABlock variant replacing full `Attention` with 1-stage Spatial-Reduction `SRAAttention`."""
+
+    def __init__(
+        self, c: int, attn_ratio: float = 0.5, num_heads: int = 4, shortcut: bool = True, sr_ratio: int = 2
+    ) -> None:
+        """Initialize SRAPSABlock with `SRAAttention` and 1x1 FFN."""
+        super().__init__(c, attn_ratio=attn_ratio, num_heads=num_heads, shortcut=shortcut)
+        self.attn = SRAAttention(c, num_heads=num_heads, attn_ratio=attn_ratio, sr_ratio=sr_ratio)
+
+
+class C2SRAPSA(C2PSA):
+    """C2PSA variant stacking `SRAPSABlock` modules (`sr_ratio=2`) for high-fidelity 1-stage global attention."""
+
+    def __init__(self, c1: int, c2: int, n: int = 1, e: float = 0.5, sr_ratio: int = 2):
+        """Initialize C2SRAPSA module."""
+        super().__init__(c1, c2, n=n, e=e)
+        self.m = nn.Sequential(
+            *(
+                SRAPSABlock(self.c, attn_ratio=0.5, num_heads=max(self.c // 64, 1), sr_ratio=sr_ratio)
                 for _ in range(n)
             )
         )
@@ -2459,7 +2525,7 @@ class C3k2_ADLite(C2f):
             k_d (int): Kernel size for deep (`c3k=True` or `attn` enabled) blocks.
         """
         super().__init__(c1, c2, n, shortcut, g, e)
-        attn_cls = CAAgentPSABlock if attn == "agent" else PSABlock
+        attn_cls = CAAgentPSABlock if attn == "agent" else SRAPSABlock if attn == "sra" else PSABlock
         self.m = nn.ModuleList(
             nn.Sequential(
                 ADLiteBottleneck(self.c, self.c, shortcut=shortcut, k=k_d),

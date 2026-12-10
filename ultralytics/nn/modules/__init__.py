@@ -21,6 +21,7 @@ from .block import (
     C2,
     C2AgentPSA,
     C2PSA,
+    C2SRAPSA,
     C3,
     C3TR,
     CIB,
@@ -76,6 +77,8 @@ from .block import (
     RepVGGDW,
     ResNetLayer,
     SCDown,
+    SRAAttention,
+    SRAPSABlock,
     TorchVision,
 )
 from .conv import (
@@ -132,6 +135,7 @@ __all__ = (
     "C2",
     "C2AgentPSA",
     "C2PSA",
+    "C2SRAPSA",
     "C3",
     "C3TR",
     "CBAM",
@@ -215,6 +219,8 @@ __all__ = (
     "RepVGGDW",
     "ResNetLayer",
     "SCDown",
+    "SRAAttention",
+    "SRAPSABlock",
     "Segment",
     "Segment26",
     "SemanticSegment",
