@@ -17,6 +17,7 @@ from .transformer import TransformerBlock
 __all__ = (
     "C1",
     "C2",
+    "C2AgentPSA",
     "C2PSA",
     "C3",
     "C3TR",
@@ -49,6 +50,8 @@ __all__ = (
     "C3k_3",
     "C3k_light",
     "C3x",
+    "CAAgentAttention",
+    "CAAgentPSABlock",
     "CBFuse",
     "CBLinear",
     "CDStripRepDW",
@@ -1102,7 +1105,7 @@ class C3k2(C2f):
         n: int = 1,
         c3k: bool = False,
         e: float = 0.5,
-        attn: bool = False,
+        attn: bool | str = False,
         g: int = 1,
         shortcut: bool = True,
     ):
@@ -1114,15 +1117,16 @@ class C3k2(C2f):
             n (int): Number of blocks.
             c3k (bool): Whether to use C3k blocks.
             e (float): Expansion ratio.
-            attn (bool): Whether to use attention blocks.
+            attn (bool | str): True for `PSABlock`, `'agent'` for `CAAgentPSABlock`, or False for no attention.
             g (int): Groups for convolutions.
             shortcut (bool): Whether to use shortcut connections.
         """
         super().__init__(c1, c2, n, shortcut, g, e)
+        attn_cls = CAAgentPSABlock if attn == "agent" else PSABlock
         self.m = nn.ModuleList(
             nn.Sequential(
                 Bottleneck(self.c, self.c, shortcut, g),
-                PSABlock(self.c, attn_ratio=0.5, num_heads=max(self.c // 64, 1)),
+                attn_cls(self.c, attn_ratio=0.5, num_heads=max(self.c // 64, 1)),
             )
             if attn
             else C3k(self.c, self.c, 2, shortcut, g)
@@ -1518,6 +1522,74 @@ class C2PSA(nn.Module):
         a, b = self.cv1(x).split((self.c, self.c), dim=1)
         b = self.m(b)
         return self.cv2(torch.cat((a, b), 1))
+
+
+class CAAgentAttention(Attention):
+    """Contrast-Aware Pyramid Agent Attention reducing O(N^2) spatial self-attention to O(N*M) via dual-pool agents."""
+
+    def __init__(self, dim: int, num_heads: int = 8, attn_ratio: float = 0.5, agent_grid: int = 7):
+        """Initialize CAAgentAttention with identical parameter layout to `Attention` for 100% weight transfer.
+
+        Args:
+            dim (int): Input and output channel dimension.
+            num_heads (int): Number of attention heads.
+            attn_ratio (float): Ratio of key dimension to head dimension.
+            agent_grid (int): Spatial grid size `g` producing `M = g * g` representative agent tokens.
+        """
+        super().__init__(dim, num_heads=num_heads, attn_ratio=attn_ratio)
+        self.agent_grid = agent_grid
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Compute 2-stage dual-pool (baseline + peak contrast) Agent Softmax Attention plus local 3x3 DW PE."""
+        B, C, H, W = x.shape
+        N = H * W
+        BH = B * self.num_heads
+        qkv = self.qkv(x).view(B, self.num_heads, self.key_dim * 2 + self.head_dim, H, W)
+        q_sp, k_sp, v_sp = qkv.split([self.key_dim, self.key_dim, self.head_dim], dim=2)
+
+        q_map = q_sp.reshape(BH, self.key_dim, H, W)
+        g = min(self.agent_grid, H, W)
+        if g == H and g == W:
+            a_map = q_map
+        else:
+            # 0.75 * Avg + 0.25 * Max = Avg + 0.25 * (Max - Avg): unit DC gain + local lesion peak contrast
+            a_map = 0.75 * F.adaptive_avg_pool2d(q_map, (g, g)) + 0.25 * F.adaptive_max_pool2d(q_map, (g, g))
+
+        q = q_map.flatten(2)
+        k = k_sp.reshape(BH, self.key_dim, N)
+        v = v_sp.reshape(BH, self.head_dim, N)
+        a = a_map.flatten(2) * self.scale  # pre-scale small M=g*g agent tensor once for both matmuls
+
+        attn_k = (a.transpose(-2, -1) @ k).softmax(dim=-1)  # (BH, M, N)
+        v_agent = attn_k @ v.transpose(-2, -1)  # (BH, M, head_dim)
+        attn_q = (q.transpose(-2, -1) @ a).softmax(dim=-1)  # (BH, N, M)
+        y = (attn_q @ v_agent).transpose(-2, -1).reshape(B, C, H, W) + self.pe(v.reshape(B, C, H, W))
+        return self.proj(y)
+
+
+class CAAgentPSABlock(PSABlock):
+    """PSABlock variant replacing quadratic `Attention` with linear-complexity `CAAgentAttention`."""
+
+    def __init__(
+        self, c: int, attn_ratio: float = 0.5, num_heads: int = 4, shortcut: bool = True, agent_grid: int = 7
+    ) -> None:
+        """Initialize CAAgentPSABlock with `CAAgentAttention` and 1x1 FFN."""
+        super().__init__(c, attn_ratio=attn_ratio, num_heads=num_heads, shortcut=shortcut)
+        self.attn = CAAgentAttention(c, num_heads=num_heads, attn_ratio=attn_ratio, agent_grid=agent_grid)
+
+
+class C2AgentPSA(C2PSA):
+    """C2PSA variant stacking `CAAgentPSABlock` modules for O(N*M) global-local attention at high resolution."""
+
+    def __init__(self, c1: int, c2: int, n: int = 1, e: float = 0.5, agent_grid: int = 7):
+        """Initialize C2AgentPSA module."""
+        super().__init__(c1, c2, n=n, e=e)
+        self.m = nn.Sequential(
+            *(
+                CAAgentPSABlock(self.c, attn_ratio=0.5, num_heads=max(self.c // 64, 1), agent_grid=agent_grid)
+                for _ in range(n)
+            )
+        )
 
 
 class C2fPSA(C2f):
@@ -2366,7 +2438,7 @@ class C3k2_ADLite(C2f):
         n: int = 1,
         c3k: bool = False,
         e: float = 0.5,
-        attn: bool = False,
+        attn: bool | str = False,
         g: int = 1,
         shortcut: bool = True,
         k_s: int = 5,
@@ -2380,17 +2452,18 @@ class C3k2_ADLite(C2f):
             n (int): Number of inner blocks.
             c3k (bool): If True, uses deep large-kernel `ADLiteC3k`; otherwise `ADLiteBottleneck`.
             e (float): Hidden channel expansion ratio.
-            attn (bool): Whether to pair `ADLiteBottleneck` with `PSABlock` attention.
+            attn (bool | str): True for `PSABlock`, `'agent'` for `CAAgentPSABlock`, or False for no attention.
             g (int): Groups argument kept for `C3k2` drop-in compatibility.
             shortcut (bool): Whether to use shortcut connections.
             k_s (int): Kernel size for shallow (`c3k=False`) blocks.
-            k_d (int): Kernel size for deep (`c3k=True` or `attn=True`) blocks.
+            k_d (int): Kernel size for deep (`c3k=True` or `attn` enabled) blocks.
         """
         super().__init__(c1, c2, n, shortcut, g, e)
+        attn_cls = CAAgentPSABlock if attn == "agent" else PSABlock
         self.m = nn.ModuleList(
             nn.Sequential(
                 ADLiteBottleneck(self.c, self.c, shortcut=shortcut, k=k_d),
-                PSABlock(self.c, attn_ratio=0.5, num_heads=max(self.c // 64, 1)),
+                attn_cls(self.c, attn_ratio=0.5, num_heads=max(self.c // 64, 1)),
             )
             if attn
             else ADLiteC3k(self.c, self.c, 2, shortcut=shortcut, g=g, k=k_d)

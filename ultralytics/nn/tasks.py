@@ -41,6 +41,7 @@ from ultralytics.nn.modules import (
     C2fAttn,
     C2fCIB,
     C2fPSA,
+    C2AgentPSA,
     C3Ghost,
     C3k2,
     C3k2_3,
@@ -2130,6 +2131,7 @@ def parse_model(d, ch, verbose=True):
             SPP,
             SPPF,
             C2fPSA,
+            C2AgentPSA,
             C2PSA,
             DWConv,
             Focus,
@@ -2192,6 +2194,7 @@ def parse_model(d, ch, verbose=True):
             RepC3,
             C2fPSA,
             C2fCIB,
+            C2AgentPSA,
             C2PSA,
             A2C2f,
         }
