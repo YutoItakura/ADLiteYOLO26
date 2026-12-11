@@ -3,11 +3,11 @@
 
 Pipeline:
 1. Unified 100% Tensor Initialization via `DetectionModel.load()`:
-   - Bit-for-bit transfer of all structure-matching layers (Stem, P2/P3 C3k2, Downsample Convs, SPPF, C2PSA, PSABlock,
+   - Bit-for-bit transfer of all structure-matching layers (Stem, Downsample Convs, SPPF, C2PSA, PSABlock, `cv2`,
      and Detect head), which remain strictly frozen (`eval()`, `requires_grad=False`) throughout alignment.
-   - Analytical 5x5 impulse decomposition into every `ADLiteBottleneck` (`rep_dw` and `pw`) with Kaiming-safe variance.
+   - Analytical initialization into every `ADLiteBottleneck` (`RepStripConv` and `3x3 Conv`) across all stages.
 2. Forward BatchNorm Calibration Pass on real images for `C3k2_ADLite` blocks prior to gradient updates.
-3. Label-free Teacher-Student Feature Alignment (`SmoothL1 + 0.5 * Cosine`) across all mid/deep stages (`C3k2_ADLite`,
+3. Label-free Teacher-Student Feature Alignment (`SmoothL1 + 0.5 * Cosine`) across all stages (`C3k2_ADLite`,
    `SPPF`, `C2PSA`) with 2x priority weighting on the three neck outputs (`[16, 19, 22]`) entering `Detect`.
 
 Usage (Google Colab / CLI):

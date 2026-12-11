@@ -54,7 +54,7 @@ from ultralytics.nn.modules import (
     C3x,
     CBFuse,
     CBLinear,
-    CDStripRepDW,
+    RepStripConv,
     COStemP1,
     COStemP2,
     Classify,
@@ -272,7 +272,7 @@ class BaseModel(torch.nn.Module):
         """
         # BN folds into a QAT conv exactly, its per-channel weight range scales along; merged branches and transposed
         # convs have no such rescale for their ranges, so they stay as trained
-        skip = (Conv2, ConvTranspose, RepConv, RepVGGDW, CDStripRepDW, RepCDConv) if is_qat(self) else ()
+        skip = (Conv2, ConvTranspose, RepConv, RepVGGDW, RepStripConv, RepCDConv) if is_qat(self) else ()
         if not self.is_fused():
             for m in self.model.modules():
                 if isinstance(m, skip):
@@ -290,7 +290,7 @@ class BaseModel(torch.nn.Module):
                 if isinstance(m, RepConv):
                     m.fuse_convs()
                     m.forward = m.forward_fuse  # update forward
-                if isinstance(m, (RepVGGDW, CDStripRepDW, RepCDConv, COStemP1, COStemP2)):
+                if isinstance(m, (RepVGGDW, RepStripConv, RepCDConv, COStemP1, COStemP2)):
                     m.fuse()
                     m.forward = m.forward_fuse
                 if isinstance(m, Detect):
@@ -304,7 +304,8 @@ class BaseModel(torch.nn.Module):
         return not any(
             (isinstance(m, (Conv, ConvTranspose, COStemP1, COStemP2)) and hasattr(m, "bn"))
             or (isinstance(m, (RepConv, RepVGGDW)) and hasattr(m, "conv1"))
-            or (isinstance(m, (CDStripRepDW, RepCDConv)) and hasattr(m, "cd_bn"))
+            or (isinstance(m, RepStripConv) and hasattr(m, "dw_lk"))
+            or (isinstance(m, RepCDConv) and hasattr(m, "cd_bn"))
             or (isinstance(m, Detect) and m.cv2 is not None and getattr(m, "one2one_cv2", None) is not None)
             for m in self.modules()
         )
