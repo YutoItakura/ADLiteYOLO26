@@ -166,6 +166,7 @@ class BaseDataset(Dataset):
         self.labels = self.get_labels()
         self.update_labels(include_class=classes)  # single_cls and include_class
         self.tile = tile
+        self.fast_preprocess = bool(getattr(hyp, "fast_preprocess", False)) and not augment and not tile
         self.tile_counts = []
         self._source_image = (None, None)
         self.source_images = None
@@ -338,26 +339,39 @@ class BaseDataset(Dataset):
         """
         im = self.ims[i]
         if im is None:  # not cached in RAM
-            im = self._load_source(i)
-            if self.tile:
-                x1, y1, x2, y2 = self.labels[i]["tile"]
-                im = im[y1:y2, x1:x2].copy()
-
-            h0, w0 = im.shape[:2]  # orig hw
             shape = tuple(self.imgsz) if isinstance(self.imgsz, (tuple, list)) else (self.imgsz, self.imgsz)
             imgsz = max(shape)
+            orig_hw = None
+            f, fn = self.im_files[i], self.npy_files[i]
+            if (
+                self.fast_preprocess
+                and self.cv2_flag == cv2.IMREAD_COLOR
+                and not (fn.exists() and (self.cache == "disk" or fn.stat().st_mtime >= Path(f).stat().st_mtime))
+            ):
+                im, orig_hw = imread(f, flags=self.cv2_flag, max_size=imgsz, return_orig_shape=True)
+                if im is None:
+                    raise FileNotFoundError(f"Image Not Found {f}")
+            else:
+                im = self._load_source(i)
+                if self.tile:
+                    x1, y1, x2, y2 = self.labels[i]["tile"]
+                    im = im[y1:y2, x1:x2].copy()
+
+            h0, w0 = orig_hw if orig_hw is not None else im.shape[:2]  # orig hw
             if rect_mode:  # resize long side to imgsz while maintaining aspect ratio
                 if resize_short:  # resize short side to imgsz while maintaining aspect ratio
                     r = imgsz / min(h0, w0)  # ratio
                     if r != 1:  # if sizes are not equal
                         w, h = (math.ceil(w0 * r), imgsz) if h0 < w0 else (imgsz, math.ceil(h0 * r))
-                        im = cv2.resize(im, (w, h), interpolation=cv2.INTER_LINEAR)
+                        if im.shape[:2] != (h, w):
+                            im = cv2.resize(im, (w, h), interpolation=cv2.INTER_LINEAR)
                 else:
                     r = imgsz / max(h0, w0)  # ratio
                     if r != 1:  # if sizes are not equal
                         w, h = (min(math.ceil(w0 * r), imgsz), min(math.ceil(h0 * r), imgsz))
-                        im = cv2.resize(im, (w, h), interpolation=cv2.INTER_LINEAR)
-            elif (h0, w0) != shape:  # resize by stretching to the requested shape
+                        if im.shape[:2] != (h, w):
+                            im = cv2.resize(im, (w, h), interpolation=cv2.INTER_LINEAR)
+            elif im.shape[:2] != shape:  # resize by stretching to the requested shape
                 im = cv2.resize(im, shape[::-1], interpolation=cv2.INTER_LINEAR)
             if im.ndim == 2:
                 im = im[..., None]

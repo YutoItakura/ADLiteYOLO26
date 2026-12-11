@@ -108,7 +108,8 @@ class DetectionValidator(BaseValidator):
         """
         batch = self.preprocess_targets(batch)
         batch["img"] = batch["img"].to(self.device, non_blocking=self.device.type not in {"cpu", "mps"})
-        batch["img"] = (batch["img"].half() if self.args.quantize == 16 else batch["img"].float()) / 255
+        img = batch["img"].half() if self.args.quantize == 16 else batch["img"].float()
+        batch["img"] = img.mul_(1.0 / 255.0) if getattr(self.args, "fast_preprocess", False) else img / 255
         return batch
 
     def init_metrics(self, model: torch.nn.Module) -> None:
