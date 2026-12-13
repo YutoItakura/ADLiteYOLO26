@@ -1785,8 +1785,8 @@ class LetterBox(BaseTransform):
         Returns:
             (dict): Parameters including 'orig_shape', 'new_shape', 'ratio', padding, and resize info.
         """
-        img = labels["img"]
-        shape = img.shape[:2]  # current shape [height, width]
+        img = labels.get("img")
+        shape = img.shape[:2] if img is not None else labels["resized_shape"]  # current shape [height, width]
         new_shape = labels.pop("rect_shape", self.new_shape)
         if isinstance(new_shape, int):
             new_shape = (new_shape, new_shape)
@@ -1835,6 +1835,12 @@ class LetterBox(BaseTransform):
         Returns:
             (dict): Updated labels with resized and padded image.
         """
+        if "gpu_jpeg" in labels:
+            new_unpad = params["new_unpad"]
+            top, bottom, left, right = params["top"], params["bottom"], params["left"], params["right"]
+            labels["gpu_jpeg"] = (labels["gpu_jpeg"], (new_unpad[1], new_unpad[0]), (left, right, top, bottom))
+            labels["resized_shape"] = (new_unpad[1] + top + bottom, new_unpad[0] + left + right)
+            return labels
         img = labels["img"]
         shape = img.shape[:2]
         new_unpad = params["new_unpad"]
@@ -2409,7 +2415,7 @@ class Format(BaseTransform):
             (dict[str, Any]): Parameters including 'h', 'w', 'cls', 'instances', and 'nl'.
         """
         img = labels.get("img")
-        h, w = img.shape[:2] if img is not None else (0, 0)
+        h, w = img.shape[:2] if img is not None else labels.get("resized_shape", (0, 0))
         cls = labels.pop("cls", np.array([]))
         instances = labels.pop("instances", None)
         if instances is not None:
@@ -2427,6 +2433,10 @@ class Format(BaseTransform):
         Returns:
             (dict[str, Any]): Updated labels with 'img' as a PyTorch tensor.
         """
+        if "gpu_jpeg" in labels:
+            labels.pop("img", None)
+            labels["img"] = torch.empty((0,), dtype=torch.uint8)
+            return labels
         img = labels.pop("img", None)
         if img is not None:
             labels["img"] = self._format_img(img)

@@ -107,6 +107,16 @@ class DetectionValidator(BaseValidator):
             (dict[str, Any]): Preprocessed batch.
         """
         batch = self.preprocess_targets(batch)
+        if "gpu_jpeg" in batch:
+            from ultralytics.utils.patches import decode_gpu_letterbox
+
+            dtype = torch.float16 if self.args.quantize == 16 else torch.float32
+            imgs = [
+                decode_gpu_letterbox(im_file, target_hw, pad_ltrb, self.device, dtype)
+                for im_file, target_hw, pad_ltrb in batch.pop("gpu_jpeg")
+            ]
+            batch["img"] = imgs[0].unsqueeze(0) if len(imgs) == 1 else torch.stack(imgs, 0)
+            return batch
         batch["img"] = batch["img"].to(self.device, non_blocking=self.device.type not in {"cpu", "mps"})
         img = batch["img"].half() if self.args.quantize == 16 else batch["img"].float()
         batch["img"] = img.mul_(1.0 / 255.0) if getattr(self.args, "fast_preprocess", False) else img / 255
@@ -453,9 +463,20 @@ class DetectionValidator(BaseValidator):
             (Dataset): YOLO dataset.
         """
         fraction = get_split_fraction(self.args.fraction, self.args.split or "val")
-        return build_yolo_dataset(
+        dataset = build_yolo_dataset(
             self.args, img_path, batch, self.data, mode=mode, stride=self.stride, fraction=fraction
         )
+        if (
+            mode == "val"
+            and not self.training
+            and getattr(self.args, "fast_preprocess", False)
+            and self.device is not None
+            and self.device.type == "cuda"
+            and not self.args.tile
+            and self.data.get("channels", 3) == 3
+        ):
+            dataset.gpu_preprocess = True
+        return dataset
 
     def get_dataloader(self, dataset_path: str, batch_size: int) -> torch.utils.data.DataLoader:
         """Construct and return dataloader.

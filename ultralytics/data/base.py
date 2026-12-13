@@ -167,6 +167,7 @@ class BaseDataset(Dataset):
         self.update_labels(include_class=classes)  # single_cls and include_class
         self.tile = tile
         self.fast_preprocess = bool(getattr(hyp, "fast_preprocess", False)) and not augment and not tile
+        self.gpu_preprocess = False
         self.tile_counts = []
         self._source_image = (None, None)
         self.source_images = None
@@ -506,6 +507,7 @@ class BaseDataset(Dataset):
         irect = ar.argsort()
         self.im_files = [self.im_files[i] for i in irect]
         self.labels = [self.labels[i] for i in irect]
+        self.im_shapes = s[irect]
         ar = ar[irect]
 
         # Set training image shapes
@@ -543,6 +545,17 @@ class BaseDataset(Dataset):
             image = self._load_source(index)
             label["img"] = image if image.ndim == 3 else image[..., None]
             label["ori_shape"] = label["resized_shape"] = image.shape[:2]
+        elif self.gpu_preprocess and self.ims[index] is None:
+            hw0 = self.im_shapes[index] if hasattr(self, "im_shapes") else self.labels[index]["shape"]
+            h0, w0 = int(hw0[0]), int(hw0[1])
+            shape = tuple(self.imgsz) if isinstance(self.imgsz, (tuple, list)) else (self.imgsz, self.imgsz)
+            imgsz = max(shape)
+            r = imgsz / max(h0, w0)
+            h, w = (min(math.ceil(h0 * r), imgsz), min(math.ceil(w0 * r), imgsz)) if r != 1 else (h0, w0)
+            label["img"] = None
+            label["gpu_jpeg"] = self.im_files[index]
+            label["ori_shape"] = (h0, w0)
+            label["resized_shape"] = (h, w)
         else:
             label["img"], label["ori_shape"], label["resized_shape"] = self.load_image(index)
         label["ratio_pad"] = (

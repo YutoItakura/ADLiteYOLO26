@@ -56,6 +56,120 @@ def _jpeg_shape(data: memoryview) -> tuple[int, int] | None:
     return None
 
 
+def _jpeg_exif_orientation(data: memoryview) -> int:
+    """Return EXIF Orientation tag (1..8) from a JPEG APP1 segment without decoding pixels, or 1 if absent."""
+    n = len(data)
+    if n < 12 or data[0] != 0xFF or data[1] != 0xD8:
+        return 1
+    i = 2
+    while i + 4 < n:
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        while i < n and data[i] == 0xFF:
+            i += 1
+        if i >= n:
+            return 1
+        m = data[i]
+        if m in {0xD9, 0xDA}:
+            return 1
+        if m == 0x01 or 0xD0 <= m <= 0xD8:
+            i += 1
+            continue
+        if i + 2 >= n:
+            return 1
+        seg_len = (data[i + 1] << 8) | data[i + 2]
+        if seg_len < 2:
+            return 1
+        if m == 0xE1 and i + 17 < n and bytes(data[i + 3 : i + 9]) == b"Exif\x00\x00":
+            tiff = i + 9
+            end = min(n, i + 1 + seg_len)
+            bo = bytes(data[tiff : tiff + 2])
+            if bo not in {b"II", b"MM"} or tiff + 8 > end:
+                return 1
+            order = "little" if bo == b"II" else "big"
+            ifd_off = int.from_bytes(data[tiff + 4 : tiff + 8], order)
+            pos = tiff + ifd_off
+            if pos + 2 > end:
+                return 1
+            num_entries = int.from_bytes(data[pos : pos + 2], order)
+            pos += 2
+            for _ in range(num_entries):
+                if pos + 12 > end:
+                    break
+                if int.from_bytes(data[pos : pos + 2], order) == 0x0112:  # Orientation tag
+                    val = int.from_bytes(data[pos + 8 : pos + 10], order)
+                    return val if 1 <= val <= 8 else 1
+                pos += 12
+            return 1
+        i += 1 + seg_len
+    return 1
+
+
+def _apply_exif_orient_chw(t: torch.Tensor, orient: int) -> torch.Tensor:
+    """Apply EXIF orientation (1..8) to a `(C, H, W)` tensor on its current device."""
+    if orient == 2:
+        return t.flip(2)
+    if orient == 3:
+        return t.flip((1, 2))
+    if orient == 4:
+        return t.flip(1)
+    if orient == 5:
+        return t.transpose(1, 2)
+    if orient == 6:
+        return torch.rot90(t, -1, (1, 2))
+    if orient == 7:
+        return torch.rot90(t, 1, (1, 2)).flip(1)
+    if orient == 8:
+        return torch.rot90(t, 1, (1, 2))
+    return t
+
+
+def decode_gpu_letterbox(
+    filename: str | Path,
+    target_hw: tuple[int, int],
+    pad_ltrb: tuple[int, int, int, int],
+    device: torch.device,
+    dtype: torch.dtype,
+    padding_value: int = 114,
+) -> torch.Tensor:
+    """Decode, EXIF-orient, antialiased-resize, letterbox-pad, and normalize an image on CUDA GPU with CPU fallback."""
+    import torch.nn.functional as F
+
+    filename = str(filename)
+    left, right, top, bottom = pad_ltrb
+    if filename.lower().endswith((".jpg", ".jpeg")) and device.type == "cuda":
+        try:
+            from torchvision.io import ImageReadMode, decode_jpeg
+
+            raw = np.fromfile(filename, np.uint8)
+            if raw.size >= 12 and raw[0] == 0xFF and raw[1] == 0xD8:
+                orient = _jpeg_exif_orientation(memoryview(raw))
+                img = decode_jpeg(torch.from_numpy(raw), mode=ImageReadMode.RGB, device=device)  # (3, H, W) uint8
+                if orient != 1:
+                    img = _apply_exif_orient_chw(img, orient)
+                img = img.unsqueeze(0).float()
+                if img.shape[2:] != target_hw:
+                    img = F.interpolate(img, size=target_hw, mode="bilinear", align_corners=False, antialias=True)
+                if left or right or top or bottom:
+                    img = F.pad(img, (left, right, top, bottom), value=float(padding_value))
+                return img.squeeze(0).to(dtype).mul_(1.0 / 255.0)
+        except Exception:
+            pass
+
+    # Seamless CPU fallback for non-JPEG (PNG/WebP/HEIC) or JPEGs unsupported by nvJPEG
+    im = imread(filename, flags=cv2.IMREAD_COLOR, max_size=max(target_hw))
+    if im is None:
+        raise FileNotFoundError(f"Image Not Found {filename}")
+    if im.shape[:2] != target_hw:
+        im = cv2.resize(im, (target_hw[1], target_hw[0]), interpolation=cv2.INTER_LINEAR)
+    if left or right or top or bottom:
+        im = cv2.copyMakeBorder(im, top, bottom, left, right, cv2.BORDER_CONSTANT, value=(padding_value,) * 3)
+    t = torch.from_numpy(im).to(device, non_blocking=device.type == "cuda")
+    t = t.permute(2, 0, 1).contiguous().flip(0)
+    return t.to(dtype).mul_(1.0 / 255.0)
+
+
 def imread(
     filename: str | Path,
     flags: int = cv2.IMREAD_COLOR,
